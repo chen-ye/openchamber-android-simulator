@@ -23,7 +23,7 @@
   "openchamber": {
     "apiVersion": 1,
     "engines": {
-      "openchamber": ">=2.7.1"
+      "openchamber": ">=2.9.0"
     },
     "id": "android-simulator",
     "name": "Android Simulator",
@@ -32,7 +32,8 @@
       "panel": {
         "entry": "dist/panel/index.html",
         "dock": "top",
-        "size": 44
+        "size": 44,
+        "mobile": true
       },
       "page": {
         "entry": "dist/page/index.html",
@@ -91,13 +92,13 @@
     }
   },
   "dependencies": {
-    "@openchamber/sdk": "2.7.1"
+    "@openchamber/sdk": "2.9.0"
   },
   "devDependencies": {
-    "@types/bun": "latest",
-    "@types/node": "^26.6.6"
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11"
   },
   "peerDependencies": {
-    "typescript": "^7"
+    "typescript": "^7.0.2"
   }
 }
