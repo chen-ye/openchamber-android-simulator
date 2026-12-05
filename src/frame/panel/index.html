@@ -10,7 +10,8 @@
         background: var(--oc-background, transparent);
         color: var(--oc-foreground, inherit);
         font-family: var(--oc-font, system-ui, sans-serif);
-        overflow: hidden;
+        overflow-x: hidden;
+        overflow-y: auto;
       }
       #root {
         padding: 6px 8px;
@@ -29,29 +30,103 @@
         min-height: 32px;
       }
       .oc-slot-device {
-        min-width: 140px;
-        max-width: 220px;
-        flex: 1 1 150px;
+        min-width: min(210px, 100%);
+        max-width: 340px;
+        flex: 1 1 220px;
+      }
+      .oc-slot-device .oc-sdk-select,
+      .oc-slot-device .oc-sdk-trigger {
+        width: 100%;
+      }
+      .oc-slot-device .oc-sdk-trigger {
+        align-self: stretch;
       }
       .oc-slot-group {
         display: flex;
         align-items: center;
         gap: 2px;
+        flex-wrap: wrap;
+        min-width: 0;
+        max-width: 100%;
       }
       .oc-slot-badge {
         margin-left: auto;
       }
+      .oc-device-drawer {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 6px;
+        border-radius: var(--radius, var(--oc-radius, 9px));
+        border: 1px solid var(--oc-sdk-edge, var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.25))));
+        background: var(--surface-elevated, var(--oc-elevated, rgba(128, 128, 128, 0.06)));
+        color: var(--surface-elevated-foreground, var(--oc-elevated-fg, inherit));
+      }
+      .oc-device-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        max-height: 184px;
+        overflow-y: auto;
+        min-width: 0;
+      }
+      .oc-device-list .oc-sdk-option:hover,
+      .oc-device-list .oc-sdk-option[data-active="true"] {
+        background: var(--interactive-hover, var(--oc-hover, rgba(128, 128, 128, 0.12)));
+      }
+      .oc-dev-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        flex: 0 0 auto;
+        background: var(--surface-muted-foreground, var(--oc-muted, #94a3b8));
+      }
+      .oc-dev-dot[data-state="booted"] {
+        background: var(--status-success, var(--oc-success, #22c55e));
+      }
+      .oc-dev-dot[data-state="booting"] {
+        background: var(--status-info, var(--oc-info, #38bdf8));
+      }
+      .oc-dev-dot[data-state="unauthorized"] {
+        background: var(--status-warning, var(--oc-warning, #f59e0b));
+      }
+      .oc-tcp-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        padding-top: 6px;
+        border-top: 1px solid var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.22)));
+      }
+      .oc-tcp-field {
+        flex: 1 1 0%;
+        min-width: 0;
+      }
+      .oc-tcp-btn {
+        flex: 0 0 auto;
+        margin-top: 2px;
+      }
       .oc-extras-row {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         gap: 6px;
         flex-wrap: wrap;
-        padding-top: 4px;
+        padding-top: 6px;
         border-top: 1px solid var(--oc-border, rgba(128, 128, 128, 0.25));
       }
+      .oc-extra-pair {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        flex: 1 1 240px;
+        min-width: 0;
+      }
       .oc-extra-field {
-        flex: 1 1 170px;
-        min-width: 140px;
+        flex: 1 1 0%;
+        min-width: 0;
+      }
+      .oc-extra-btn {
+        flex: 0 0 auto;
+        margin-top: 2px;
       }
     </style>
   </head>

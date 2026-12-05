@@ -12,6 +12,7 @@ export interface ServiceDiscoveryRecord {
 export interface AgentToolRequest {
   readonly tool: 'android_device' | 'android_input' | 'android_inspect';
   readonly input: Record<string, unknown>;
+  readonly sessionId?: string;
 }
 
 export interface AgentToolResponse {

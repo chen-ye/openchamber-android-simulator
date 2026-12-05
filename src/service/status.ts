@@ -7,6 +7,7 @@ import {
   type GuestStatusRow,
   type GuestStatusView,
 } from '@openchamber/sdk';
+import { canStopOrDisconnectDevice } from '../shared/devices.ts';
 import type { AndroidDevice, SimulatorState } from '../shared/types.ts';
 
 export type StatusActionTarget =
@@ -88,11 +89,7 @@ export function buildStatusView(state: SimulatorState): GuestStatusView {
         label: 'Boot',
         variant: 'outline',
       });
-    } else if (
-      active.state === 'booted' &&
-      active.serial &&
-      (active.kind === 'emulator' || active.transport === 'tcp')
-    ) {
+    } else if (canStopOrDisconnectDevice(active) && active.serial) {
       actions.push({
         kind: 'button',
         id: statusActionId('shutdown', active.serial),

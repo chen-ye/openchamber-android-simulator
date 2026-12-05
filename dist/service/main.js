@@ -1,5 +1,3 @@
-// src/service/main.ts
-import http from "node:http";
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
@@ -332,10 +330,56 @@ var readSurfaceResizeRequest = (body) => {
     return null;
   return { width: Math.round(width), height: Math.round(height) };
 };
+// src/service/server.ts
+import http from "node:http";
+
 // src/core/adb.ts
 import { accessSync, constants, existsSync as existsSync2, openSync, readFileSync } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
+
+// src/shared/devices.ts
+function normalizeTcpAddress(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed)
+    return "";
+  if (trimmed.startsWith("[")) {
+    return trimmed.includes("]:") ? trimmed : `${trimmed}:5555`;
+  }
+  const colonCount = (trimmed.match(/:/g) ?? []).length;
+  if (colonCount === 0)
+    return `${trimmed}:5555`;
+  return trimmed;
+}
+function findDeviceMatch(devices, idOrSerial) {
+  const wanted = idOrSerial.trim();
+  if (!wanted)
+    return null;
+  const direct = devices.find((d) => d.id === wanted || d.serial === wanted);
+  if (direct)
+    return direct;
+  if (wanted.startsWith("avd:")) {
+    const avd = wanted.slice(4);
+    const byAvd = devices.find((d) => d.avdName === avd);
+    if (byAvd)
+      return byAvd;
+  }
+  const norm = normalizeTcpAddress(wanted);
+  if (norm && norm !== wanted) {
+    const byNorm = devices.find((d) => d.id === norm || d.serial === norm);
+    if (byNorm)
+      return byNorm;
+  }
+  return null;
+}
+function canStopOrDisconnectDevice(dev) {
+  if (!dev?.serial)
+    return false;
+  if (dev.transport === "tcp") {
+    return dev.state === "booted" || dev.state === "booting" || dev.state === "offline" || dev.state === "unauthorized";
+  }
+  return dev.kind === "emulator" && (dev.state === "booted" || dev.state === "offline");
+}
 
 // src/core/exec.ts
 import { execFile, spawn } from "node:child_process";
@@ -617,7 +661,15 @@ async function queryApiLevel(serial, bins = resolveBinaries()) {
   const val = res.stdout.trim();
   return /^\d+$/.test(val) ? val : null;
 }
+var pendingBoots = new Map;
+async function ensureAdbServerRunning(bins = resolveBinaries()) {
+  if (!bins.adb)
+    return false;
+  const res = await execText(bins.adb, ["start-server"], { timeoutMs: 6000 });
+  return res.code === 0;
+}
 async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) {
+  const activeBootingAvds = new Set([...bootingAvds, ...pendingBoots.keys()]);
   const [avds, adbRes] = await Promise.all([
     listAvds(bins),
     bins.adb ? execText(bins.adb, ["devices", "-l"], { timeoutMs: 4000 }) : Promise.resolve(null)
@@ -679,7 +731,7 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
       avdName: avd.avdName,
       label: avd.avdName,
       kind: "avd",
-      state: bootingAvds.has(avd.avdName) ? "booting" : "off",
+      state: activeBootingAvds.has(avd.avdName) ? "booting" : "off",
       model: avd.model,
       apiLevel: avd.apiLevel,
       transport: "avd",
@@ -704,7 +756,7 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
   devices.sort((a, b) => rank(a.state) - rank(b.state) || a.label.localeCompare(b.label));
   return devices;
 }
-async function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
+async function bootAvdInternal(avdName, options = {}, bins = resolveBinaries()) {
   if (!bins.emulator) {
     throw new Error("Android emulator binary not found (checked ANDROID_HOME/emulator/emulator).");
   }
@@ -736,6 +788,18 @@ async function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
     await new Promise((r) => setTimeout(r, 1200));
   }
   throw new Error(`Timed out waiting for AVD "${avdName}" to finish booting.`);
+}
+function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
+  const existing = pendingBoots.get(avdName);
+  if (existing)
+    return existing;
+  const promise = bootAvdInternal(avdName, options, bins).finally(() => {
+    if (pendingBoots.get(avdName) === promise) {
+      pendingBoots.delete(avdName);
+    }
+  });
+  pendingBoots.set(avdName, promise);
+  return promise;
 }
 async function shutdownDevice(serial, bins = resolveBinaries()) {
   if (!bins.adb)
@@ -835,6 +899,16 @@ ${res.stderr}`.trim();
   }
   return combined;
 }
+function validateAdbConnectOutput(stdout, stderr, exitCode, target) {
+  const out = `${stdout}
+${stderr}`.trim();
+  const hasConnectedLine = /^(?:already\s+)?connected to\s+/im.test(out);
+  const hasErrorLine = /^(?:adb:\s*)?(?:failed|unable|cannot|bad port|missing port|empty address|invalid|error[:\s])/im.test(out);
+  if (exitCode !== 0 || hasErrorLine || !hasConnectedLine) {
+    throw new Error(out || `adb connect ${target} failed.`);
+  }
+  return out;
+}
 async function connectTcpDevice(address, bins = resolveBinaries()) {
   if (!bins.adb)
     throw new Error("adb binary not found.");
@@ -842,12 +916,7 @@ async function connectTcpDevice(address, bins = resolveBinaries()) {
   if (!target)
     throw new Error('"address" (host:port) is required.');
   const res = await execText(bins.adb, ["connect", target], { timeoutMs: 1e4 });
-  const out = `${res.stdout}
-${res.stderr}`.trim();
-  if (res.code !== 0 || /failed|unable|refused/i.test(out)) {
-    throw new Error(out || `adb connect ${target} failed.`);
-  }
-  return out;
+  return validateAdbConnectOutput(res.stdout, res.stderr, res.code, target);
 }
 async function launchApp(serial, packageName, activity, bins = resolveBinaries()) {
   if (!bins.adb)
@@ -1031,8 +1100,8 @@ async function diagnoseEnvironment(options = {}, bins = resolveBinaries()) {
     bins.emulator ? execText(bins.emulator, ["-version"], { timeoutMs: 4000, env: androidToolEnv(bins.sdkRoot) }) : Promise.resolve(null),
     bins.ffmpeg ? execText(bins.ffmpeg, ["-version"], { timeoutMs: 3000 }) : Promise.resolve(null)
   ]);
-  const devices = await discoverDevices(new Set, bins);
-  const target = options.serial ? devices.find((d) => d.serial === options.serial || d.id === options.serial) : devices.find((d) => d.state === "booted");
+  const devices = await discoverDevices(options.bootingAvds ?? new Set, bins);
+  const target = options.serial ? findDeviceMatch(devices, options.serial) : null;
   let deviceProbe = null;
   if (target?.serial && target.state === "booted") {
     if (options.attemptFix && bins.adb) {
@@ -1551,40 +1620,52 @@ async function annotateScreenshotPng(png, nodes) {
 
 // src/core/controller.ts
 var TEMP_DIR = "/tmp/opencode";
+var ARTIFACT_SUBDIR = "android-sim";
 var KEYCODE_DEL = 67;
 var KEYCODE_ENTER = 66;
 var KEYCODE_MOVE_END = 123;
 var SAFE_SCREENSHOT_NAME_RE = /^[A-Za-z0-9._-]+$/;
-function ensureTempDir() {
-  mkdirSync(TEMP_DIR, { recursive: true });
-  return TEMP_DIR;
+var artifactSeq = 0;
+function nextArtifactSeq() {
+  artifactSeq = (artifactSeq + 1) % 1e6;
+  return artifactSeq;
 }
 function safeSerialTag(serial) {
-  return serial.replace(/[^A-Za-z0-9_.-]/g, "_");
+  const cleaned = serial.replace(/[^A-Za-z0-9_.-]/g, "_");
+  if (!cleaned || /^\.+$/.test(cleaned))
+    return "device";
+  return cleaned;
+}
+function ensureDeviceTempDir(serial) {
+  const dir = path3.join(TEMP_DIR, ARTIFACT_SUBDIR, safeSerialTag(serial));
+  mkdirSync(dir, { recursive: true });
+  return dir;
 }
 function resolveScreenshotPath(serial, rawFilename) {
-  const dir = ensureTempDir();
   if (rawFilename === undefined || rawFilename === null) {
-    return path3.join(dir, `android-sim-${safeSerialTag(serial)}-${Date.now()}.png`);
+    const dir = ensureDeviceTempDir(serial);
+    return path3.join(dir, `screenshot-${Date.now()}-${process.pid}-${nextArtifactSeq()}.png`);
   }
   if (typeof rawFilename !== "string") {
     throw new Error("filename must be a string when provided.");
   }
   const trimmed = rawFilename.trim();
   if (!trimmed) {
-    return path3.join(dir, `android-sim-${safeSerialTag(serial)}-${Date.now()}.png`);
+    const dir = ensureDeviceTempDir(serial);
+    return path3.join(dir, `screenshot-${Date.now()}-${process.pid}-${nextArtifactSeq()}.png`);
   }
   if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\x00") || trimmed === "." || trimmed === ".." || trimmed.includes("..")) {
-    throw new Error('filename must be a plain file name under /tmp/opencode/ (no path separators or "..").');
+    throw new Error(`filename must be a plain file name under /tmp/opencode/${ARTIFACT_SUBDIR}/<serial>/ (no path separators or "..").`);
   }
   if (!SAFE_SCREENSHOT_NAME_RE.test(trimmed)) {
     throw new Error('filename may only contain letters, digits, ".", "_", and "-".');
   }
   const withExt = trimmed.toLowerCase().endsWith(".png") ? trimmed : `${trimmed}.png`;
+  const dir = ensureDeviceTempDir(serial);
   const resolved = path3.resolve(dir, withExt);
   const resolvedDir = path3.resolve(dir);
   if (!resolved.startsWith(`${resolvedDir}${path3.sep}`)) {
-    throw new Error("filename resolved outside /tmp/opencode/.");
+    throw new Error(`filename resolved outside /tmp/opencode/${ARTIFACT_SUBDIR}/.`);
   }
   return resolved;
 }
@@ -1650,30 +1731,80 @@ function resolveKeycodeNumber(raw) {
   }
   throw new Error(`Unknown Android keycode: ${String(raw)}`);
 }
-async function resolveBootedSerial(requestedSerial, preferredSerial) {
-  const devices = await discoverDevices();
+function findMatchedDevice(devices, wanted) {
+  return findDeviceMatch(devices, wanted) ?? devices.find((d) => d.avdName === wanted) ?? null;
+}
+function resolveBootedSerialFromDevices(requestedSerial, preferredSerial, devices) {
   const booted = devices.filter((d) => d.state === "booted" && d.serial);
   if (typeof requestedSerial === "string" && requestedSerial.trim()) {
     const wanted = requestedSerial.trim();
-    const match = booted.find((d) => d.serial === wanted || d.id === wanted || d.avdName === wanted);
-    if (!match?.serial) {
-      throw new Error(`Device "${wanted}" is not booted or not found.`);
+    const match = findMatchedDevice(booted, wanted);
+    if (match?.serial) {
+      return match.serial;
     }
-    return match.serial;
+    const existing = findMatchedDevice(devices, wanted);
+    if (existing) {
+      if (existing.state === "off") {
+        throw new Error(`AVD "${existing.avdName ?? wanted}" is off. Call android_device({ action: "boot", avd: "${existing.avdName ?? wanted}" }) first.`);
+      }
+      if (existing.state === "booting") {
+        throw new Error(`Device "${wanted}" (${existing.serial ?? existing.id}) is still booting; wait and retry.`);
+      }
+      const id = existing.serial ?? existing.id;
+      throw new Error(`Device "${wanted}" (${id}) is currently ${existing.state}. Check ADB connection or run android_device({ action: "diagnose", serial: "${id}", attemptFix: true }).`);
+    }
+    throw new Error(`Device "${wanted}" is not booted or not found.`);
   }
   if (preferredSerial) {
-    const pref = booted.find((d) => d.serial === preferredSerial || d.id === preferredSerial);
+    const pref = findMatchedDevice(booted, preferredSerial);
     if (pref?.serial)
       return pref.serial;
+    const existing = findMatchedDevice(devices, preferredSerial);
+    throw new Error(`Session-bound device "${preferredSerial}" is ${existing ? `currently ${existing.state}` : "not connected"}. Specify "serial" or re-bind this session with android_device({ action: "select", serial: "..." }).`);
   }
   if (booted.length === 1 && booted[0]?.serial) {
     return booted[0].serial;
   }
   if (booted.length === 0) {
-    const offAvds = devices.filter((d) => d.kind === "avd" && d.avdName).map((d) => d.avdName);
-    throw new Error(offAvds.length > 0 ? `No Android device is booted. Available AVDs: ${offAvds.join(", ")}. Call android_device with action="boot" first.` : "No booted Android emulator or ADB device found.");
+    const nonBooted = devices.filter((d) => d.state === "booting" || d.state === "offline" || d.state === "unauthorized").map((d) => `${d.serial ?? d.id} [${d.state}]`);
+    const offAvds = devices.filter((d) => d.kind === "avd" && d.state === "off" && d.avdName).map((d) => d.avdName);
+    const parts = ["No Android device is booted."];
+    if (nonBooted.length > 0) {
+      parts.push(`Detected non-booted devices: ${nonBooted.join(", ")}.`);
+    }
+    if (offAvds.length > 0) {
+      parts.push(`Available AVDs: ${offAvds.join(", ")}. Call android_device with action="boot" first.`);
+    }
+    throw new Error(parts.join(" "));
   }
-  throw new Error(`Multiple booted Android devices found (${booted.map((d) => d.serial).join(", ")}). Specify "serial".`);
+  throw new Error(`Multiple booted Android devices found (${booted.map((d) => d.serial).join(", ")}). Specify "serial" or bind this session with android_device({ action: "select", serial: "..." }).`);
+}
+function resolveDiagnoseSerialFromDevices(requestedSerial, preferredSerial, devices) {
+  if (typeof requestedSerial === "string" && requestedSerial.trim()) {
+    const wanted = requestedSerial.trim();
+    const match = findMatchedDevice(devices, wanted);
+    if (match)
+      return match.serial ?? undefined;
+    return wanted.startsWith("avd:") ? undefined : wanted;
+  }
+  if (preferredSerial) {
+    const match = findMatchedDevice(devices, preferredSerial);
+    if (match)
+      return match.serial ?? undefined;
+    return preferredSerial.startsWith("avd:") ? undefined : preferredSerial;
+  }
+  const booted = devices.filter((d) => d.state === "booted" && d.serial);
+  if (booted.length === 1 && booted[0]?.serial) {
+    return booted[0].serial;
+  }
+  if (booted.length > 1) {
+    throw new Error(`Multiple booted Android devices found (${booted.map((d) => d.serial).join(", ")}). Specify "serial" for diagnose or bind this session with android_device({ action: "select", serial: "..." }).`);
+  }
+  return;
+}
+async function resolveBootedSerial(requestedSerial, preferredSerial, bins = resolveBinaries(), bootingAvds = new Set) {
+  const devices = await discoverDevices(bootingAvds, bins);
+  return resolveBootedSerialFromDevices(requestedSerial, preferredSerial, devices);
 }
 function summarizeNode(n) {
   const label = n.text || n.contentDesc || n.resourceId || n.className.split(".").pop() || "node";
@@ -1935,11 +2066,12 @@ async function runSingleInputStep(serial, step, ctx, bins) {
 }
 async function executeAgentTool(tool, input, ctx = {}) {
   const bins = resolveBinaries();
+  const bootingAvds = ctx.bootingAvds ?? new Set;
   if (tool === "android_device") {
     const action = String(input.action ?? "list");
     switch (action) {
       case "list": {
-        const devices = await discoverDevices(new Set, bins);
+        const devices = await discoverDevices(bootingAvds, bins);
         return {
           devices,
           selectedSerial: ctx.preferredSerial ?? null,
@@ -1955,8 +2087,8 @@ async function executeAgentTool(tool, input, ctx = {}) {
         const id = String(input.serial ?? input.avd ?? "").trim();
         if (!id)
           throw new Error('Provide "serial" or "avd" to select.');
-        const devices = await discoverDevices(new Set, bins);
-        const match = devices.find((d) => d.id === id || d.serial === id || d.avdName === id);
+        const devices = await discoverDevices(bootingAvds, bins);
+        const match = findMatchedDevice(devices, id);
         if (!match)
           throw new Error(`Device "${id}" not found.`);
         ctx.onSelectDevice?.(match.id);
@@ -1965,11 +2097,11 @@ async function executeAgentTool(tool, input, ctx = {}) {
       case "connect": {
         const address = String(input.address ?? input.serial ?? "").trim();
         const message = await connectTcpDevice(address, bins);
-        ctx.onDeviceListChanged?.();
+        await ctx.onDeviceListChanged?.();
         return { address, message };
       }
       case "boot": {
-        const devices = await discoverDevices(new Set, bins);
+        const devices = await discoverDevices(bootingAvds, bins);
         let avdName = typeof input.avd === "string" && input.avd.trim() ? input.avd.trim() : null;
         if (!avdName && typeof input.serial === "string" && input.serial.startsWith("avd:")) {
           avdName = input.serial.slice(4);
@@ -1984,24 +2116,56 @@ async function executeAgentTool(tool, input, ctx = {}) {
             throw new Error(`Multiple AVDs found (${avds.map((d) => d.avdName).join(", ")}). Specify "avd".`);
           }
         }
-        const booted = await bootAvd(avdName, { headless: input.headless !== false, cold: input.cold === true }, bins);
+        ctx.onBootStart?.(avdName);
+        let booted;
+        try {
+          booted = await bootAvd(avdName, { headless: input.headless !== false, cold: input.cold === true }, bins);
+        } finally {
+          ctx.onBootEnd?.(avdName);
+        }
         ctx.onSelectDevice?.(booted.id);
-        ctx.onDeviceListChanged?.();
+        await ctx.onDeviceListChanged?.();
         return { device: booted };
       }
       case "shutdown": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        let serial = null;
+        const devices = await discoverDevices(bootingAvds, bins);
+        if (typeof input.serial === "string" && input.serial.trim()) {
+          const match = findMatchedDevice(devices, input.serial.trim());
+          if (match?.serial && canStopOrDisconnectDevice(match)) {
+            serial = match.serial;
+          }
+        } else if (ctx.preferredSerial) {
+          const match = findMatchedDevice(devices, ctx.preferredSerial);
+          if (match?.serial && canStopOrDisconnectDevice(match)) {
+            serial = match.serial;
+          }
+        }
+        if (!serial) {
+          serial = resolveBootedSerialFromDevices(input.serial, ctx.preferredSerial, devices);
+        }
+        const matchedDevice = findMatchedDevice(devices, serial);
+        await ctx.onBeforeShutdown?.(serial);
         const message = await shutdownDevice(serial, bins);
         lastLayoutBySerial.delete(serial);
-        ctx.onDeviceListChanged?.();
+        ctx.onAfterShutdown?.(serial, matchedDevice);
+        await ctx.onDeviceListChanged?.();
         return { serial, message };
       }
       case "diagnose": {
-        const serial = typeof input.serial === "string" && input.serial.trim() ? input.serial.trim() : ctx.preferredSerial ?? undefined;
-        return diagnoseEnvironment({ serial, attemptFix: input.attemptFix === true }, bins);
+        const attemptFix = input.attemptFix === true;
+        if (attemptFix) {
+          await ensureAdbServerRunning(bins);
+        }
+        const devices = await discoverDevices(bootingAvds, bins);
+        const serial = resolveDiagnoseSerialFromDevices(input.serial, ctx.preferredSerial, devices);
+        if (serial) {
+          return withDeviceLock(serial, () => diagnoseEnvironment({ serial, attemptFix, bootingAvds }, bins));
+        }
+        return diagnoseEnvironment({ attemptFix, bootingAvds }, bins);
       }
       case "rotate": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         return withDeviceLock(serial, async () => {
           const deg = input.rotation === 0 || input.rotation === 90 || input.rotation === 180 || input.rotation === 270 ? input.rotation : undefined;
           const rotation = await setRotation(serial, deg, bins);
@@ -2009,7 +2173,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "appearance": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         return withDeviceLock(serial, async () => {
           const mode = input.appearance === "dark" || input.appearance === "light" ? input.appearance : "dark";
           const applied = await setAppearance(serial, mode, bins);
@@ -2017,7 +2181,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "open_url": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const url = String(input.url ?? "").trim();
         if (!url)
           throw new Error('"url" is required for action="open_url".');
@@ -2027,7 +2191,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "install_apk": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const paths = Array.isArray(input.apkPaths) ? input.apkPaths.map((p) => String(p).trim()).filter(Boolean) : String(input.apkPath ?? "").trim();
         const grantPermissions = input.grantPermissions === true;
         return withDeviceLock(serial, async () => {
@@ -2036,7 +2200,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "launch": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const pkg = String(input.package ?? "").trim();
         const activity = typeof input.activity === "string" ? input.activity : undefined;
         return withDeviceLock(serial, async () => {
@@ -2045,7 +2209,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "stop_app": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const pkg = String(input.package ?? "").trim();
         return withDeviceLock(serial, async () => {
           const output = await stopApp(serial, pkg, bins);
@@ -2053,7 +2217,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "clear_data": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const pkg = String(input.package ?? "").trim();
         return withDeviceLock(serial, async () => {
           const output = await clearAppData(serial, pkg, bins);
@@ -2066,7 +2230,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
   }
   if (tool === "android_input") {
     const action = String(input.action ?? "");
-    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
     return withDeviceLock(serial, async () => {
       if (action === "sequence") {
         const steps = Array.isArray(input.steps) ? input.steps : [];
@@ -2089,7 +2253,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
   }
   if (tool === "android_inspect") {
     const action = String(input.action ?? "layout");
-    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
     return withDeviceLock(serial, async () => {
       switch (action) {
         case "screenshot": {
@@ -2133,8 +2297,8 @@ async function executeAgentTool(tool, input, ctx = {}) {
           if (input.annotate === true) {
             const png = await screencapPng(serial, bins);
             const annotated = await annotateScreenshotPng(png, flatNodes);
-            const dir = ensureTempDir();
-            annotatedPath = path3.join(dir, `android-layout-${safeSerialTag(serial)}-${Date.now()}.png`);
+            const dir = ensureDeviceTempDir(serial);
+            annotatedPath = path3.join(dir, `layout-${Date.now()}-${process.pid}-${nextArtifactSeq()}.png`);
             writeFileSync(annotatedPath, annotated);
           }
           return {
@@ -2967,46 +3131,6 @@ async function injectAndroidKey(serial, keycode, session) {
   await adbKey(serial, keycode);
 }
 
-// src/service/state-file.ts
-import { chmodSync, existsSync as existsSync3, readFileSync as readFileSync2, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
-import os3 from "node:os";
-import path4 from "node:path";
-
-// src/shared/protocol.ts
-var SERVICE_DISCOVERY_FILENAME = "openchamber-android-simulator-service.json";
-
-// src/service/state-file.ts
-function discoveryFilePath() {
-  return path4.join(os3.tmpdir(), SERVICE_DISCOVERY_FILENAME);
-}
-function writeServiceDiscovery(record) {
-  const file = discoveryFilePath();
-  writeFileSync2(file, JSON.stringify(record), { mode: 384 });
-  try {
-    chmodSync(file, 384);
-  } catch {}
-}
-function readServiceDiscovery() {
-  const file = discoveryFilePath();
-  if (!existsSync3(file))
-    return null;
-  try {
-    const raw = JSON.parse(readFileSync2(file, "utf8"));
-    if (typeof raw.port === "number" && raw.port > 0 && typeof raw.token === "string" && raw.token.length > 0 && typeof raw.pid === "number") {
-      return raw;
-    }
-  } catch {}
-  return null;
-}
-function clearServiceDiscovery(pid) {
-  const current = readServiceDiscovery();
-  if (current && current.pid !== pid)
-    return;
-  try {
-    unlinkSync(discoveryFilePath());
-  } catch {}
-}
-
 // src/service/status.ts
 function fnv1aHex6(input) {
   let hash = 2166136261;
@@ -3058,7 +3182,7 @@ function buildStatusView(state) {
         label: "Boot",
         variant: "outline"
       });
-    } else if (active.state === "booted" && active.serial && (active.kind === "emulator" || active.transport === "tcp")) {
+    } else if (canStopOrDisconnectDevice(active) && active.serial) {
       actions.push({
         kind: "button",
         id: statusActionId("shutdown", active.serial),
@@ -3456,717 +3580,1093 @@ class StreamManager {
   }
 }
 
+// src/service/server.ts
+function createSimulatorService(options) {
+  const { token, host } = options;
+  const deps = {
+    discoverDevices: options.deps?.discoverDevices ?? discoverDevices,
+    bootAvd: options.deps?.bootAvd ?? bootAvd,
+    connectTcpDevice: options.deps?.connectTcpDevice ?? connectTcpDevice,
+    shutdownDevice: options.deps?.shutdownDevice ?? shutdownDevice,
+    getAppearance: options.deps?.getAppearance ?? getAppearance,
+    setAppearance: options.deps?.setAppearance ?? setAppearance,
+    getRotation: options.deps?.getRotation ?? getRotation,
+    setRotation: options.deps?.setRotation ?? setRotation,
+    installApk: options.deps?.installApk ?? installApk,
+    openUrl: options.deps?.openUrl ?? openUrl,
+    resolveBinaries: options.deps?.resolveBinaries ?? resolveBinaries,
+    executeAgentTool: options.deps?.executeAgentTool ?? executeAgentTool
+  };
+  const streams = new StreamManager;
+  const surfaceInputState = new DeviceInputState;
+  const pageInputStates = new Map;
+  const bootingAvds = new Set;
+  const disconnectedTcpTargets = new Set;
+  const pendingConnects = new Map;
+  const sessionSelections = new Map;
+  const appearanceBySerial = new Map;
+  const rotationBySerial = new Map;
+  let devicesCache = [];
+  let selectedId = null;
+  let quality = "balanced";
+  let framed = true;
+  let surfaceController = "none";
+  let agentActiveUntil = 0;
+  let nextAgentPointerId = 2n;
+  let lastAction = null;
+  let lastInstructionsText = "";
+  const placeholderWaiters = new Set;
+  let lastPlaceholderKey = "";
+  let lastPlaceholderSeq = 0;
+  const blobs = new Map;
+  const BLOBS_MAX = 8;
+  function putBlob(id, base64) {
+    blobs.delete(id);
+    blobs.set(id, base64);
+    while (blobs.size > BLOBS_MAX) {
+      const oldest = blobs.keys().next().value;
+      if (!oldest)
+        break;
+      blobs.delete(oldest);
+    }
+    return { id, length: base64.length };
+  }
+  function pageInputOf(serial) {
+    let st = pageInputStates.get(serial);
+    if (!st) {
+      st = new DeviceInputState;
+      pageInputStates.set(serial, st);
+    }
+    return st;
+  }
+  function wakePlaceholderWaiters() {
+    lastPlaceholderKey = "";
+    for (const wake of placeholderWaiters)
+      wake();
+    placeholderWaiters.clear();
+  }
+  function noteAction(message) {
+    lastAction = { message, at: Date.now() };
+  }
+  function recordTcpDisconnected(serial, devicesSnapshot = devicesCache) {
+    const matched = devicesSnapshot.find((d) => d.serial === serial || d.id === serial);
+    if (!serial.includes(":") && matched?.transport !== "tcp")
+      return;
+    const normalized = normalizeTcpAddress(serial);
+    if (!normalized)
+      return;
+    disconnectedTcpTargets.add(normalized);
+    if (host) {
+      host.emit("tcp-disconnected", { serial, normalized }).catch(() => {
+        return;
+      });
+    }
+  }
+  function clearSelectedIfMatches(serial) {
+    if (!selectedId)
+      return;
+    if (selectedId === serial) {
+      selectedId = null;
+      return;
+    }
+    const norm = normalizeTcpAddress(serial);
+    if (norm && normalizeTcpAddress(selectedId) === norm) {
+      selectedId = null;
+    }
+  }
+  function clearSessionSelectionsForSerial(serial, devicesSnapshot = devicesCache) {
+    const norm = normalizeTcpAddress(serial);
+    const matched = devicesSnapshot.find((d) => d.serial === serial || d.id === serial);
+    const avdId = matched?.avdName ? `avd:${matched.avdName}` : null;
+    for (const [sid, bound] of sessionSelections) {
+      if (bound === serial || matched && bound === matched.id || avdId && bound === avdId || norm && normalizeTcpAddress(bound) === norm) {
+        sessionSelections.delete(sid);
+      }
+    }
+  }
+  function clearDeviceMetadata(serial) {
+    appearanceBySerial.delete(serial);
+    rotationBySerial.delete(serial);
+  }
+  function pickActiveDevice(devices) {
+    if (selectedId) {
+      const match = findDeviceMatch(devices, selectedId);
+      if (match) {
+        if (selectedId !== match.id)
+          selectedId = match.id;
+        return match;
+      }
+    }
+    const booted = devices.find((d) => d.state === "booted");
+    if (booted) {
+      selectedId = booted.id;
+      return booted;
+    }
+    const first = devices[0] ?? null;
+    if (first)
+      selectedId = first.id;
+    return first;
+  }
+  async function updateAgentInstructions(devices) {
+    if (!host)
+      return;
+    const summary = devices.length === 0 ? "Android Simulator extension active; no AVDs or ADB devices currently detected." : `Android Simulator devices (${devices.map((d) => `${d.avdName ?? d.serial ?? d.id} [${d.state}${d.serial ? `, ${d.serial}` : ""}]`).join("; ")}). Use android_device, android_input, and android_inspect tools.`;
+    const text = summary.slice(0, 4000);
+    if (text === lastInstructionsText)
+      return;
+    lastInstructionsText = text;
+    await host.setInstructions(null, text).catch(() => {
+      return;
+    });
+  }
+  async function refreshDevices(syncMetadata = false) {
+    const next = await deps.discoverDevices(bootingAvds);
+    devicesCache = next;
+    pickActiveDevice(next);
+    const bootedDevices = next.filter((d) => Boolean(d.state === "booted" && d.serial));
+    if (syncMetadata && bootedDevices.length > 0) {
+      await Promise.all(bootedDevices.map(async (dev) => {
+        const [app, rot] = await Promise.all([
+          deps.getAppearance(dev.serial),
+          deps.getRotation(dev.serial)
+        ]);
+        if (app !== null)
+          appearanceBySerial.set(dev.serial, app);
+        else
+          appearanceBySerial.delete(dev.serial);
+        rotationBySerial.set(dev.serial, rot);
+      }));
+    }
+    const bootedIds = new Set(bootedDevices.map((d) => d.serial));
+    for (const d of next) {
+      if (d.state === "booted" && d.serial) {
+        streams.get(d.serial)?.setTitle(d.label);
+      }
+    }
+    for (const existing of [...pageInputStates.keys()]) {
+      if (!bootedIds.has(existing))
+        pageInputStates.delete(existing);
+    }
+    for (const existing of [...appearanceBySerial.keys()]) {
+      if (!bootedIds.has(existing))
+        appearanceBySerial.delete(existing);
+    }
+    for (const existing of [...rotationBySerial.keys()]) {
+      if (!bootedIds.has(existing))
+        rotationBySerial.delete(existing);
+    }
+    updateAgentInstructions(next);
+    return next;
+  }
+  function buildStateSnapshot(targetId) {
+    const bins = deps.resolveBinaries();
+    const hasTarget = typeof targetId === "string" && targetId.length > 0;
+    const active = hasTarget ? findDeviceMatch(devicesCache, targetId) : pickActiveDevice(devicesCache);
+    const stream = active?.serial ? streams.get(active.serial) : null;
+    const activeSerial = active?.state === "booted" ? active.serial : null;
+    return {
+      devices: devicesCache,
+      selectedId: hasTarget ? active?.id ?? null : active?.id ?? selectedId,
+      active,
+      stream: stream?.status() ?? {
+        running: false,
+        mode: "off",
+        width: active?.screenWidth ?? 0,
+        height: active?.screenHeight ?? 0,
+        fps: 0,
+        error: null
+      },
+      quality,
+      framed,
+      appearance: activeSerial ? appearanceBySerial.get(activeSerial) ?? null : null,
+      rotation: activeSerial ? rotationBySerial.get(activeSerial) ?? 0 : 0,
+      agentActive: Date.now() < agentActiveUntil,
+      toolsAvailable: {
+        adb: Boolean(bins.adb),
+        emulator: Boolean(bins.emulator),
+        scrcpyServer: Boolean(bins.scrcpyServer),
+        ffmpeg: Boolean(bins.ffmpeg)
+      },
+      lastAction,
+      disconnectedTcpTargets: [...disconnectedTcpTargets]
+    };
+  }
+  function resolveSerialTarget(bodySerial) {
+    if (typeof bodySerial === "string" && bodySerial.trim()) {
+      const wanted = bodySerial.trim();
+      const match = findDeviceMatch(devicesCache, wanted);
+      if (match) {
+        if (match.serial && match.state === "booted")
+          return match.serial;
+        throw new Error(`Device "${wanted}" is not booted (state: ${match.state}).`);
+      }
+      if (wanted.startsWith("avd:")) {
+        throw new Error(`AVD "${wanted.slice(4)}" is not booted.`);
+      }
+      return wanted;
+    }
+    const active = pickActiveDevice(devicesCache);
+    if (!active?.serial || active.state !== "booted") {
+      throw new Error("No booted Android device selected.");
+    }
+    return active.serial;
+  }
+  function resolveShutdownTarget(bodyId) {
+    if (typeof bodyId === "string" && bodyId.trim()) {
+      const wanted = bodyId.trim();
+      const match = findDeviceMatch(devicesCache, wanted);
+      if (match) {
+        if (match.serial && canStopOrDisconnectDevice(match))
+          return match.serial;
+        throw new Error(`Device "${wanted}" cannot be stopped or disconnected (state: ${match.state}).`);
+      }
+      if (wanted.startsWith("avd:")) {
+        throw new Error(`AVD "${wanted.slice(4)}" is not running.`);
+      }
+      return wanted;
+    }
+    const active = pickActiveDevice(devicesCache);
+    if (active?.serial && canStopOrDisconnectDevice(active)) {
+      return active.serial;
+    }
+    throw new Error("No running emulator or TCP device selected.");
+  }
+  function sanitizeTitle(title) {
+    return title.replace(/[^\x20-\x7e]/g, "").slice(0, SURFACE_TITLE_MAX) || "Android";
+  }
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let data = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        data += chunk;
+        if (data.length > 4 * 1024 * 1024) {
+          reject(new Error("Body too large"));
+          req.destroy();
+        }
+      });
+      req.on("end", () => resolve(data));
+      req.on("error", reject);
+    });
+  }
+  async function readJsonObject(req) {
+    const raw = await readBody(req);
+    if (!raw.trim())
+      return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  function json(res, status, body) {
+    const text = JSON.stringify(body);
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    });
+    res.end(text);
+  }
+  async function connectTcpDeduped(address) {
+    const key = normalizeTcpAddress(address) || address.trim();
+    const existing = pendingConnects.get(key);
+    if (existing)
+      return existing;
+    const promise = deps.connectTcpDevice(address).finally(() => {
+      pendingConnects.delete(key);
+    });
+    pendingConnects.set(key, promise);
+    return promise;
+  }
+  async function handleSurfaceFrame(_req, res, url) {
+    const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+    const reqWait = Number.parseInt(url.searchParams.get("wait") ?? "0", 10) || 0;
+    const waitMs = Math.max(0, Math.min(SURFACE_FRAME_WAIT_MS, reqWait));
+    if (devicesCache.length === 0) {
+      await refreshDevices(false);
+    }
+    const active = pickActiveDevice(devicesCache);
+    const abortCtrl = new AbortController;
+    res.on("close", () => abortCtrl.abort());
+    if (!active || active.state !== "booted" || !active.serial) {
+      const title = active ? `${active.label} (${active.state})` : "No Android device";
+      const key = `${active?.id ?? "none"}:${active?.state ?? "none"}`;
+      if (after === 0 || key !== lastPlaceholderKey || after < lastPlaceholderSeq) {
+        const frame = streams.placeholderFrame(title);
+        lastPlaceholderKey = key;
+        lastPlaceholderSeq = frame.seq;
+        const headers = {
+          "Content-Type": frame.mime,
+          "Content-Length": frame.bytes.length,
+          "Cache-Control": "no-store",
+          [SURFACE_SEQ_HEADER]: String(frame.seq),
+          [SURFACE_WIDTH_HEADER]: String(frame.width),
+          [SURFACE_HEIGHT_HEADER]: String(frame.height),
+          [SURFACE_TITLE_HEADER]: sanitizeTitle(frame.title)
+        };
+        res.writeHead(200, headers);
+        res.end(frame.bytes);
+        return;
+      }
+      if (waitMs > 0) {
+        await new Promise((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            placeholderWaiters.delete(done);
+            abortCtrl.signal.removeEventListener("abort", done);
+            resolve();
+          };
+          const timer = setTimeout(done, Math.min(waitMs, 4000));
+          placeholderWaiters.add(done);
+          abortCtrl.signal.addEventListener("abort", done, { once: true });
+        });
+      }
+      res.writeHead(204).end();
+      return;
+    }
+    const stream = streams.getOrCreate(active.serial, quality, active.label);
+    await stream.ensureStarted(quality);
+    const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
+    if (!frame || frame.bytes.length > SURFACE_FRAME_MAX_BYTES) {
+      res.writeHead(204).end();
+      return;
+    }
+    const headers = {
+      "Content-Type": frame.mime,
+      "Content-Length": frame.bytes.length,
+      "Cache-Control": "no-store",
+      [SURFACE_SEQ_HEADER]: String(frame.seq),
+      [SURFACE_WIDTH_HEADER]: String(frame.width),
+      [SURFACE_HEIGHT_HEADER]: String(frame.height),
+      [SURFACE_TITLE_HEADER]: sanitizeTitle(frame.title)
+    };
+    if (Date.now() < agentActiveUntil) {
+      headers[SURFACE_AGENT_ACTIVE_HEADER] = "1";
+    }
+    res.writeHead(200, headers);
+    res.end(frame.bytes);
+  }
+  async function handleSurfaceInput(req, res) {
+    const raw = await readBody(req);
+    const batch = readSurfaceInputBatch(raw);
+    if (!batch) {
+      json(res, 400, { error: "Invalid input batch" });
+      return;
+    }
+    const active = pickActiveDevice(devicesCache);
+    if (!active || active.state !== "booted" || !active.serial) {
+      json(res, 409, { error: "No booted Android device" });
+      return;
+    }
+    const stream = streams.get(active.serial);
+    const current = stream?.current();
+    if (!stream || !current || current.placeholder) {
+      json(res, 409, { error: "No simulator picture yet" });
+      return;
+    }
+    const clientSeqHeader = req.headers[SURFACE_FRAME_SEQ_HEADER];
+    const clientSeq = typeof clientSeqHeader === "string" ? Number.parseInt(clientSeqHeader, 10) : 0;
+    if (clientSeq > 0 && current.seq > 0 && Math.abs(current.seq - clientSeq) > 120) {
+      json(res, 409, { error: "Stale frame" });
+      return;
+    }
+    await dispatchSurfaceEvents({
+      events: batch.events,
+      session: stream.getScrcpySession(),
+      serial: active.serial,
+      screenWidth: current.width,
+      screenHeight: current.height,
+      state: surfaceInputState
+    });
+    res.writeHead(204).end();
+  }
+  async function handlePageFrame(res, url) {
+    const serialParam = url.searchParams.get("serial") ?? "";
+    const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+    const reqWait = Number.parseInt(url.searchParams.get("wait") ?? "0", 10) || 0;
+    const waitMs = Math.max(0, Math.min(1e4, reqWait));
+    if (devicesCache.length === 0) {
+      await refreshDevices(false);
+    }
+    const target = devicesCache.find((d) => d.id === serialParam || d.serial === serialParam);
+    if (!target || target.state !== "booted" || !target.serial) {
+      res.writeHead(204).end();
+      return;
+    }
+    const abortCtrl = new AbortController;
+    res.on("close", () => abortCtrl.abort());
+    const stream = streams.getOrCreate(target.serial, quality, target.label);
+    await stream.ensureStarted(quality);
+    const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
+    if (!frame) {
+      res.writeHead(204).end();
+      return;
+    }
+    const base64 = frame.bytes.toString("base64");
+    const data = putBlob(`page-${target.serial}-${frame.seq}`, base64);
+    const payload = {
+      seq: frame.seq,
+      mime: frame.mime,
+      width: frame.width,
+      height: frame.height,
+      rotation: rotationBySerial.get(target.serial) ?? 0,
+      data
+    };
+    json(res, 200, payload);
+  }
+  async function handlePageInput(req, res) {
+    const raw = await readBody(req);
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      json(res, 400, { error: "Invalid JSON" });
+      return;
+    }
+    const batch = readSurfaceInputBatch(JSON.stringify({ events: parsed.events }));
+    if (!batch) {
+      json(res, 400, { error: "Invalid input batch" });
+      return;
+    }
+    const serial = typeof parsed.serial === "string" ? parsed.serial : "";
+    const dev = devicesCache.find((d) => d.id === serial || d.serial === serial);
+    if (!dev?.serial || dev.state !== "booted") {
+      json(res, 409, { error: "Device is not booted" });
+      return;
+    }
+    const stream = streams.get(dev.serial);
+    const current = stream?.current();
+    if (!stream || !current) {
+      json(res, 409, { error: "No stream frame" });
+      return;
+    }
+    const w = typeof parsed.width === "number" && parsed.width > 0 ? parsed.width : current.width;
+    const h = typeof parsed.height === "number" && parsed.height > 0 ? parsed.height : current.height;
+    if (w !== current.width || h !== current.height) {
+      json(res, 409, { error: "Stale frame dimensions" });
+      return;
+    }
+    await dispatchSurfaceEvents({
+      events: batch.events,
+      session: stream.getScrcpySession(),
+      serial: dev.serial,
+      screenWidth: current.width,
+      screenHeight: current.height,
+      state: pageInputOf(dev.serial)
+    });
+    res.writeHead(204).end();
+  }
+  async function route(req, res) {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = url.pathname;
+    const method = req.method ?? "GET";
+    if (pathname === "/health") {
+      json(res, 200, { ok: true });
+      return;
+    }
+    if (method === "GET" && pathname === SURFACE_FRAME_PATH) {
+      await handleSurfaceFrame(req, res, url);
+      return;
+    }
+    if (method === "POST" && pathname === SURFACE_INPUT_PATH) {
+      await handleSurfaceInput(req, res);
+      return;
+    }
+    if (method === "POST" && pathname === SURFACE_CONTROL_PATH) {
+      const raw = await readBody(req);
+      const notice = readSurfaceControlNotice(raw);
+      if (!notice) {
+        json(res, 400, { error: "Invalid control notice" });
+        return;
+      }
+      surfaceController = notice.controller;
+      if (notice.controller !== "user") {
+        const active = pickActiveDevice(devicesCache);
+        const cur = active?.serial ? streams.get(active.serial)?.current() : null;
+        surfaceInputState.resetTouch(active?.serial ? streams.get(active.serial)?.getScrcpySession() ?? null : null, cur?.width ?? 0, cur?.height ?? 0);
+      }
+      res.writeHead(204).end();
+      return;
+    }
+    if (method === "POST" && pathname === SURFACE_RESIZE_PATH) {
+      const raw = await readBody(req);
+      if (!readSurfaceResizeRequest(raw)) {
+        json(res, 400, { error: "Invalid resize request" });
+        return;
+      }
+      json(res, 400, { error: "fixed size" });
+      return;
+    }
+    if (method === "GET" && pathname === SURFACE_CLIPBOARD_PATH) {
+      const active = pickActiveDevice(devicesCache);
+      const session = active?.serial ? streams.get(active.serial)?.getScrcpySession() ?? null : null;
+      if (!session) {
+        json(res, 404, { error: "No active scrcpy session" });
+        return;
+      }
+      const elapsed = Date.now() - surfaceInputState.lastCopyAt;
+      if (elapsed >= 0 && elapsed < 150) {
+        await new Promise((r) => setTimeout(r, 150 - elapsed));
+      }
+      const text = await session.fetchClipboard(700);
+      if (!text) {
+        json(res, 404, { error: "Clipboard empty" });
+        return;
+      }
+      json(res, 200, { text });
+      return;
+    }
+    if (method === "GET" && pathname === "/page/frame") {
+      await handlePageFrame(res, url);
+      return;
+    }
+    if (method === "POST" && pathname === "/page/input") {
+      await handlePageInput(req, res);
+      return;
+    }
+    if (method === "GET" && pathname === "/blob") {
+      const id = url.searchParams.get("id") ?? "";
+      const offset = Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0;
+      const blob = blobs.get(id);
+      if (!blob || offset < 0 || offset >= blob.length) {
+        json(res, 404, { error: "gone" });
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+      res.end(blob.slice(offset, offset + BLOB_CHUNK));
+      return;
+    }
+    if (method === "GET" && pathname === "/state") {
+      const refresh = url.searchParams.get("refresh") === "1";
+      if (refresh || devicesCache.length === 0) {
+        await refreshDevices(true);
+      }
+      json(res, 200, buildStateSnapshot(url.searchParams.get("id")));
+      return;
+    }
+    if (method === "POST" && pathname === "/select") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      await refreshDevices(false);
+      if (typeof body.id === "string" && body.id) {
+        const match = findDeviceMatch(devicesCache, body.id);
+        if (!match) {
+          json(res, 404, { error: `Device not found: ${body.id}` });
+          return;
+        }
+        selectedId = match.id;
+        noteAction(`Selected ${match.label}`);
+        wakePlaceholderWaiters();
+        if (match.state === "booted" && match.serial) {
+          const [app, rot] = await Promise.all([
+            deps.getAppearance(match.serial),
+            deps.getRotation(match.serial)
+          ]);
+          if (app !== null)
+            appearanceBySerial.set(match.serial, app);
+          else
+            appearanceBySerial.delete(match.serial);
+          rotationBySerial.set(match.serial, rot);
+        }
+      }
+      json(res, 200, buildStateSnapshot());
+      return;
+    }
+    if (method === "POST" && pathname === "/connect") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      const rawAddress = typeof body.address === "string" ? body.address.trim() : "";
+      if (!rawAddress) {
+        json(res, 400, {
+          error: '"address" (host:port) is required.',
+          message: '"address" (host:port) is required.'
+        });
+        return;
+      }
+      const normalized = normalizeTcpAddress(rawAddress);
+      try {
+        const msg = await connectTcpDeduped(normalized);
+        disconnectedTcpTargets.delete(normalized);
+        await refreshDevices(true);
+        const matched = findDeviceMatch(devicesCache, normalized) ?? findDeviceMatch(devicesCache, rawAddress);
+        if (matched && body.select !== false) {
+          selectedId = matched.id;
+          if (matched.state === "booted" && matched.serial) {
+            const [app, rot] = await Promise.all([
+              deps.getAppearance(matched.serial),
+              deps.getRotation(matched.serial)
+            ]);
+            if (app !== null)
+              appearanceBySerial.set(matched.serial, app);
+            else
+              appearanceBySerial.delete(matched.serial);
+            rotationBySerial.set(matched.serial, rot);
+          }
+        }
+        noteAction(msg);
+        wakePlaceholderWaiters();
+        json(res, 200, {
+          ...buildStateSnapshot(),
+          detail: msg,
+          connectedAddress: matched?.serial ?? normalized,
+          ...matched ? { connectedId: matched.id } : {}
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 502, { error: message, message });
+      }
+      return;
+    }
+    if (method === "POST" && pathname === "/boot") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      const id = typeof body.id === "string" ? body.id : undefined;
+      const bodyAvd = typeof body.avdName === "string" ? body.avdName : undefined;
+      await refreshDevices(false);
+      let avdName = bodyAvd?.trim() || null;
+      if (!avdName && id) {
+        const match = devicesCache.find((d) => d.id === id || d.avdName === id);
+        avdName = match?.avdName ?? (id.startsWith("avd:") ? id.slice(4) : null);
+      }
+      if (!avdName) {
+        const active = pickActiveDevice(devicesCache);
+        avdName = active?.avdName ?? null;
+      }
+      if (!avdName) {
+        json(res, 400, { error: "Select an AVD to boot." });
+        return;
+      }
+      bootingAvds.add(avdName);
+      try {
+        const booted = await deps.bootAvd(avdName, { headless: true });
+        if (body.select !== false)
+          selectedId = booted.id;
+        noteAction(`Booted ${booted.label}`);
+        await refreshDevices(true);
+        wakePlaceholderWaiters();
+        json(res, 200, buildStateSnapshot());
+      } finally {
+        bootingAvds.delete(avdName);
+      }
+      return;
+    }
+    if (method === "POST" && pathname === "/shutdown") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      let serial;
+      try {
+        serial = resolveShutdownTarget(body.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 400, { error: message, message });
+        return;
+      }
+      await streams.stop(serial);
+      const msg = await deps.shutdownDevice(serial);
+      recordTcpDisconnected(serial);
+      clearSelectedIfMatches(serial);
+      clearSessionSelectionsForSerial(serial);
+      clearDeviceMetadata(serial);
+      noteAction(msg);
+      await refreshDevices(false);
+      wakePlaceholderWaiters();
+      json(res, 200, buildStateSnapshot());
+      return;
+    }
+    if (method === "POST" && pathname === "/button") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      let serial;
+      try {
+        serial = resolveSerialTarget(body.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 400, { error: message, message });
+        return;
+      }
+      const session = streams.get(serial)?.getScrcpySession() ?? null;
+      const keyMap = {
+        back: KEYCODE_BACK,
+        home: KEYCODE_HOME,
+        recents: KEYCODE_APP_SWITCH,
+        power: KEYCODE_POWER,
+        lock: KEYCODE_POWER,
+        volume_up: KEYCODE_VOLUME_UP,
+        volume_down: KEYCODE_VOLUME_DOWN
+      };
+      const keycode = keyMap[String(body.name ?? "").toLowerCase()];
+      if (!keycode) {
+        json(res, 400, { error: `Unknown button: ${String(body.name)}` });
+        return;
+      }
+      await injectAndroidKey(serial, keycode, session);
+      noteAction(`Pressed ${body.name}`);
+      json(res, 200, buildStateSnapshot(body.id));
+      return;
+    }
+    if (method === "POST" && pathname === "/rotate") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      let serial;
+      try {
+        serial = resolveSerialTarget(body.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 400, { error: message, message });
+        return;
+      }
+      const nextRotation = await withDeviceLock(serial, () => deps.setRotation(serial, body.rotation));
+      rotationBySerial.set(serial, nextRotation);
+      noteAction(`Rotated to ${nextRotation}°`);
+      json(res, 200, buildStateSnapshot(body.id));
+      return;
+    }
+    if (method === "POST" && pathname === "/appearance") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      let serial;
+      try {
+        serial = resolveSerialTarget(body.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 400, { error: message, message });
+        return;
+      }
+      const appliedAppearance = await withDeviceLock(serial, async () => {
+        let curAppearance = appearanceBySerial.get(serial) ?? null;
+        if (body.mode === undefined && curAppearance === null) {
+          curAppearance = await deps.getAppearance(serial);
+        }
+        const nextMode = body.mode ?? (curAppearance === "dark" ? "light" : "dark");
+        return deps.setAppearance(serial, nextMode);
+      });
+      appearanceBySerial.set(serial, appliedAppearance);
+      noteAction(`Appearance: ${appliedAppearance}`);
+      json(res, 200, buildStateSnapshot(body.id));
+      return;
+    }
+    if (method === "POST" && pathname === "/quality") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      if (body.value === "full" || body.value === "balanced" || body.value === "fast") {
+        quality = body.value;
+        const active = pickActiveDevice(devicesCache);
+        if (active?.serial) {
+          const s = streams.get(active.serial);
+          if (s)
+            await s.ensureStarted(quality);
+        }
+        noteAction(`Stream quality: ${quality}`);
+      }
+      json(res, 200, buildStateSnapshot());
+      return;
+    }
+    if (method === "POST" && pathname === "/frame") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      framed = body.on !== false;
+      json(res, 200, buildStateSnapshot());
+      return;
+    }
+    if (method === "POST" && pathname === "/open-url") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      let serial;
+      try {
+        serial = resolveSerialTarget(body.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 400, { error: message, message });
+        return;
+      }
+      const msg = await withDeviceLock(serial, () => deps.openUrl(serial, String(body.url ?? "")));
+      noteAction(`Opened ${body.url}`);
+      json(res, 200, { ...buildStateSnapshot(body.id), detail: msg });
+      return;
+    }
+    if (method === "POST" && pathname === "/install-apk") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      let serial;
+      try {
+        serial = resolveSerialTarget(body.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        json(res, 400, { error: message, message });
+        return;
+      }
+      const msg = await withDeviceLock(serial, () => deps.installApk(serial, String(body.apkPath ?? "")));
+      noteAction("Installed APK");
+      json(res, 200, { ...buildStateSnapshot(body.id), detail: msg });
+      return;
+    }
+    if (method === "GET" && pathname === "/status") {
+      await refreshDevices(false);
+      json(res, 200, buildStatusView(buildStateSnapshot()));
+      return;
+    }
+    if (method === "POST" && pathname === "/status") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      const actionId = String(body.id ?? "");
+      if (devicesCache.length === 0) {
+        await refreshDevices(false);
+      }
+      const target = resolveStatusAction(actionId, devicesCache);
+      if (!target) {
+        json(res, 404, {
+          error: "Device is no longer available.",
+          message: "Device is no longer available."
+        });
+        return;
+      }
+      if (target.kind === "boot") {
+        const avd = target.avdName;
+        bootingAvds.add(avd);
+        try {
+          const booted = await deps.bootAvd(avd, { headless: true });
+          selectedId = booted.id;
+          wakePlaceholderWaiters();
+        } finally {
+          bootingAvds.delete(avd);
+        }
+      } else {
+        const serial = target.serial;
+        await streams.stop(serial);
+        await deps.shutdownDevice(serial);
+        recordTcpDisconnected(serial);
+        clearSelectedIfMatches(serial);
+        clearSessionSelectionsForSerial(serial);
+        clearDeviceMetadata(serial);
+        wakePlaceholderWaiters();
+      }
+      await refreshDevices(true);
+      json(res, 200, buildStatusView(buildStateSnapshot()));
+      return;
+    }
+    if (method === "POST" && pathname === "/agent/tool") {
+      const reqBody = JSON.parse(await readBody(req));
+      agentActiveUntil = Date.now() + SURFACE_AGENT_HOLD_MS;
+      const sessionId = typeof reqBody.sessionId === "string" && reqBody.sessionId.trim() ? reqBody.sessionId.trim() : "default";
+      const sessionSelected = sessionSelections.get(sessionId) ?? null;
+      const preToolDevices = devicesCache;
+      let listRefreshed = false;
+      const data = await deps.executeAgentTool(reqBody.tool, reqBody.input ?? {}, {
+        preferredSerial: sessionSelected,
+        bootingAvds,
+        onSelectDevice: (id) => {
+          sessionSelections.set(sessionId, id);
+        },
+        onBeforeShutdown: async (serial) => {
+          await streams.stop(serial);
+        },
+        onBootStart: (avdName) => {
+          bootingAvds.add(avdName);
+        },
+        onBootEnd: (avdName) => {
+          bootingAvds.delete(avdName);
+        },
+        onDeviceListChanged: async () => {
+          if (reqBody.tool === "android_device" && reqBody.input?.action === "connect") {
+            const addr = String(reqBody.input.address ?? reqBody.input.serial ?? "").trim();
+            const norm = normalizeTcpAddress(addr);
+            if (norm)
+              disconnectedTcpTargets.delete(norm);
+          }
+          listRefreshed = true;
+          await refreshDevices(true);
+        },
+        onScrcpyTap: async (serial, x, y, holdMs = 45) => {
+          const stream = streams.get(serial);
+          const session = stream?.getScrcpySession();
+          const cur = stream?.current();
+          if (!session || !cur || cur.width <= 0 || cur.height <= 0)
+            return false;
+          const dev = devicesCache.find((d) => d.serial === serial);
+          const sx = dev?.screenWidth && dev.screenWidth > 0 ? Math.round(x / dev.screenWidth * cur.width) : x;
+          const sy = dev?.screenHeight && dev.screenHeight > 0 ? Math.round(y / dev.screenHeight * cur.height) : y;
+          const pointerId = nextAgentPointerId;
+          nextAgentPointerId = nextAgentPointerId >= 9n ? 2n : nextAgentPointerId + 1n;
+          const ok1 = session.sendControl(encodeTouchEvent({
+            action: AMOTION_ACTION_DOWN,
+            pointerId,
+            x: sx,
+            y: sy,
+            screenWidth: cur.width,
+            screenHeight: cur.height
+          }));
+          await new Promise((r) => setTimeout(r, Math.max(40, holdMs)));
+          const ok2 = session.sendControl(encodeTouchEvent({
+            action: AMOTION_ACTION_UP,
+            pointerId,
+            x: sx,
+            y: sy,
+            screenWidth: cur.width,
+            screenHeight: cur.height
+          }));
+          return ok1 && ok2;
+        },
+        onScrcpyText: async (serial, text) => {
+          const session = streams.get(serial)?.getScrcpySession();
+          if (!session)
+            return false;
+          return session.sendControl(encodeTextEvent(text));
+        },
+        onScrcpyKey: async (serial, keycode) => {
+          const session = streams.get(serial)?.getScrcpySession();
+          if (!session)
+            return false;
+          await injectAndroidKey(serial, keycode, session);
+          return true;
+        }
+      });
+      if (data && typeof data === "object") {
+        const record = data;
+        if (reqBody.tool === "android_device" && reqBody.input?.action === "rotate" && typeof record.serial === "string" && (record.rotation === 0 || record.rotation === 90 || record.rotation === 180 || record.rotation === 270)) {
+          rotationBySerial.set(record.serial, record.rotation);
+        } else if (reqBody.tool === "android_device" && reqBody.input?.action === "appearance" && typeof record.serial === "string" && (record.appearance === "light" || record.appearance === "dark")) {
+          appearanceBySerial.set(record.serial, record.appearance);
+        } else if (reqBody.tool === "android_device" && reqBody.input?.action === "shutdown" && typeof record.serial === "string") {
+          const serial = record.serial;
+          await streams.stop(serial);
+          recordTcpDisconnected(serial, preToolDevices);
+          clearSelectedIfMatches(serial);
+          clearSessionSelectionsForSerial(serial, preToolDevices);
+          clearDeviceMetadata(serial);
+          wakePlaceholderWaiters();
+          if (!listRefreshed) {
+            await refreshDevices(true);
+          }
+        }
+      }
+      json(res, 200, { ok: true, data });
+      return;
+    }
+    json(res, 404, { error: `Not found: ${pathname}` });
+  }
+  const server = http.createServer((req, res) => {
+    if (!token || req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401).end();
+      return;
+    }
+    route(req, res).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!res.headersSent) {
+        json(res, 500, { error: message, message });
+      } else {
+        res.end();
+      }
+    });
+  });
+  return {
+    server,
+    refreshDevices,
+    buildStateSnapshot,
+    stop: async () => {
+      await streams.stopAll();
+      await new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+      });
+    }
+  };
+}
+
+// src/service/state-file.ts
+import { chmodSync, existsSync as existsSync3, readFileSync as readFileSync2, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import os3 from "node:os";
+import path4 from "node:path";
+
+// src/shared/protocol.ts
+var SERVICE_DISCOVERY_FILENAME = "openchamber-android-simulator-service.json";
+
+// src/service/state-file.ts
+function discoveryFilePath() {
+  return path4.join(os3.tmpdir(), SERVICE_DISCOVERY_FILENAME);
+}
+function writeServiceDiscovery(record) {
+  const file = discoveryFilePath();
+  writeFileSync2(file, JSON.stringify(record), { mode: 384 });
+  try {
+    chmodSync(file, 384);
+  } catch {}
+}
+function readServiceDiscovery() {
+  const file = discoveryFilePath();
+  if (!existsSync3(file))
+    return null;
+  try {
+    const raw = JSON.parse(readFileSync2(file, "utf8"));
+    if (typeof raw.port === "number" && raw.port > 0 && typeof raw.token === "string" && raw.token.length > 0 && typeof raw.pid === "number") {
+      return raw;
+    }
+  } catch {}
+  return null;
+}
+function clearServiceDiscovery(pid) {
+  const current = readServiceDiscovery();
+  if (current && current.pid !== pid)
+    return;
+  try {
+    unlinkSync(discoveryFilePath());
+  } catch {}
+}
+
 // src/service/main.ts
 var port = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? "0");
 var token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
 var host = createServiceHost({ env: process.env });
-var streams = new StreamManager;
-var surfaceInputState = new DeviceInputState;
-var pageInputStates = new Map;
-var bootingAvds = new Set;
-var devicesCache = [];
-var selectedId = null;
-var quality = "balanced";
-var framed = true;
-var cachedAppearance = null;
-var cachedRotation = 0;
-var surfaceController = "none";
-var agentActiveUntil = 0;
-var lastAction = null;
-var lastInstructionsText = "";
-var placeholderWaiters = new Set;
-var lastPlaceholderKey = "";
-var lastPlaceholderSeq = 0;
-var blobs = new Map;
-var BLOBS_MAX = 8;
-function putBlob(id, base64) {
-  blobs.delete(id);
-  blobs.set(id, base64);
-  while (blobs.size > BLOBS_MAX) {
-    const oldest = blobs.keys().next().value;
-    if (!oldest)
-      break;
-    blobs.delete(oldest);
-  }
-  return { id, length: base64.length };
-}
-function pageInputOf(serial) {
-  let st = pageInputStates.get(serial);
-  if (!st) {
-    st = new DeviceInputState;
-    pageInputStates.set(serial, st);
-  }
-  return st;
-}
-function wakePlaceholderWaiters() {
-  lastPlaceholderKey = "";
-  for (const wake of placeholderWaiters)
-    wake();
-  placeholderWaiters.clear();
-}
-function noteAction(message) {
-  lastAction = { message, at: Date.now() };
-}
-function pickActiveDevice(devices) {
-  if (selectedId) {
-    const match = devices.find((d) => d.id === selectedId || d.serial === selectedId);
-    if (match)
-      return match;
-    if (selectedId.startsWith("avd:")) {
-      const avd = selectedId.slice(4);
-      const running = devices.find((d) => d.avdName === avd);
-      if (running) {
-        selectedId = running.id;
-        return running;
-      }
-    }
-  }
-  const booted = devices.find((d) => d.state === "booted");
-  if (booted) {
-    selectedId = booted.id;
-    return booted;
-  }
-  const first = devices[0] ?? null;
-  if (first)
-    selectedId = first.id;
-  return first;
-}
-async function refreshDevices(syncMetadata = false) {
-  const next = await discoverDevices(bootingAvds);
-  devicesCache = next;
-  const active = pickActiveDevice(next);
-  if (syncMetadata && active?.state === "booted" && active.serial) {
-    const [app, rot] = await Promise.all([
-      getAppearance(active.serial),
-      getRotation(active.serial)
-    ]);
-    cachedAppearance = app;
-    cachedRotation = rot;
-  }
-  const bootedIds = new Set(next.filter((d) => d.state === "booted" && d.serial).map((d) => d.serial));
-  for (const d of next) {
-    if (d.state === "booted" && d.serial) {
-      streams.get(d.serial)?.setTitle(d.label);
-    }
-  }
-  for (const existing of [...pageInputStates.keys()]) {
-    if (!bootedIds.has(existing))
-      pageInputStates.delete(existing);
-  }
-  updateAgentInstructions(next);
-  return next;
-}
-async function updateAgentInstructions(devices) {
-  const summary = devices.length === 0 ? "Android Simulator extension active; no AVDs or ADB devices currently detected." : `Android Simulator devices (${devices.map((d) => `${d.avdName ?? d.serial ?? d.id} [${d.state}${d.serial ? `, ${d.serial}` : ""}]`).join("; ")}). Use android_device, android_input, and android_inspect tools.`;
-  const text = summary.slice(0, 4000);
-  if (text === lastInstructionsText)
-    return;
-  lastInstructionsText = text;
-  await host.setInstructions(null, text).catch(() => {
-    return;
-  });
-}
-function buildStateSnapshot(targetId) {
-  const bins = resolveBinaries();
-  const active = targetId ? devicesCache.find((d) => d.id === targetId || d.serial === targetId) ?? null : pickActiveDevice(devicesCache);
-  const stream = active?.serial ? streams.get(active.serial) : null;
-  return {
-    devices: devicesCache,
-    selectedId: active?.id ?? selectedId,
-    active,
-    stream: stream?.status() ?? {
-      running: false,
-      mode: "off",
-      width: active?.screenWidth ?? 0,
-      height: active?.screenHeight ?? 0,
-      fps: 0,
-      error: null
-    },
-    quality,
-    framed,
-    appearance: cachedAppearance,
-    rotation: cachedRotation,
-    agentActive: Date.now() < agentActiveUntil,
-    toolsAvailable: {
-      adb: Boolean(bins.adb),
-      emulator: Boolean(bins.emulator),
-      scrcpyServer: Boolean(bins.scrcpyServer),
-      ffmpeg: Boolean(bins.ffmpeg)
-    },
-    lastAction
-  };
-}
-function resolveSerialTarget(bodySerial) {
-  if (typeof bodySerial === "string" && bodySerial.trim()) {
-    const wanted = bodySerial.trim();
-    const match = devicesCache.find((d) => d.id === wanted || d.serial === wanted);
-    if (match?.serial)
-      return match.serial;
-    if (!wanted.startsWith("avd:"))
-      return wanted;
-  }
-  const active = pickActiveDevice(devicesCache);
-  if (!active?.serial || active.state !== "booted") {
-    throw new Error("No booted Android device selected.");
-  }
-  return active.serial;
-}
-function sanitizeTitle(title) {
-  return title.replace(/[^\x20-\x7e]/g, "").slice(0, SURFACE_TITLE_MAX) || "Android";
-}
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let data = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {
-      data += chunk;
-      if (data.length > 4 * 1024 * 1024) {
-        reject(new Error("Body too large"));
-        req.destroy();
-      }
-    });
-    req.on("end", () => resolve(data));
-    req.on("error", reject);
-  });
-}
-function json(res, status, body) {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Cache-Control": "no-store"
-  });
-  res.end(text);
-}
-async function handleSurfaceFrame(req, res, url) {
-  const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
-  const reqWait = Number.parseInt(url.searchParams.get("wait") ?? "0", 10) || 0;
-  const waitMs = Math.max(0, Math.min(SURFACE_FRAME_WAIT_MS, reqWait));
-  if (devicesCache.length === 0) {
-    await refreshDevices(false);
-  }
-  const active = pickActiveDevice(devicesCache);
-  const abortCtrl = new AbortController;
-  res.on("close", () => abortCtrl.abort());
-  if (!active || active.state !== "booted" || !active.serial) {
-    const title = active ? `${active.label} (${active.state})` : "No Android device";
-    const key = `${active?.id ?? "none"}:${active?.state ?? "none"}`;
-    if (after === 0 || key !== lastPlaceholderKey || after < lastPlaceholderSeq) {
-      const frame = streams.placeholderFrame(title);
-      lastPlaceholderKey = key;
-      lastPlaceholderSeq = frame.seq;
-      const headers = {
-        "Content-Type": frame.mime,
-        "Content-Length": frame.bytes.length,
-        "Cache-Control": "no-store",
-        [SURFACE_SEQ_HEADER]: String(frame.seq),
-        [SURFACE_WIDTH_HEADER]: String(frame.width),
-        [SURFACE_HEIGHT_HEADER]: String(frame.height),
-        [SURFACE_TITLE_HEADER]: sanitizeTitle(frame.title)
-      };
-      res.writeHead(200, headers);
-      res.end(frame.bytes);
-      return;
-    }
-    if (waitMs > 0) {
-      await new Promise((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          placeholderWaiters.delete(done);
-          abortCtrl.signal.removeEventListener("abort", done);
-          resolve();
-        };
-        const timer = setTimeout(done, Math.min(waitMs, 4000));
-        placeholderWaiters.add(done);
-        abortCtrl.signal.addEventListener("abort", done, { once: true });
-      });
-    }
-    res.writeHead(204).end();
-    return;
-  }
-  const stream = streams.getOrCreate(active.serial, quality, active.label);
-  await stream.ensureStarted(quality);
-  const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
-  if (!frame || frame.bytes.length > SURFACE_FRAME_MAX_BYTES) {
-    res.writeHead(204).end();
-    return;
-  }
-  const headers = {
-    "Content-Type": frame.mime,
-    "Content-Length": frame.bytes.length,
-    "Cache-Control": "no-store",
-    [SURFACE_SEQ_HEADER]: String(frame.seq),
-    [SURFACE_WIDTH_HEADER]: String(frame.width),
-    [SURFACE_HEIGHT_HEADER]: String(frame.height),
-    [SURFACE_TITLE_HEADER]: sanitizeTitle(frame.title)
-  };
-  if (Date.now() < agentActiveUntil) {
-    headers[SURFACE_AGENT_ACTIVE_HEADER] = "1";
-  }
-  res.writeHead(200, headers);
-  res.end(frame.bytes);
-}
-async function handleSurfaceInput(req, res) {
-  const raw = await readBody(req);
-  const batch = readSurfaceInputBatch(raw);
-  if (!batch) {
-    json(res, 400, { error: "Invalid input batch" });
-    return;
-  }
-  const active = pickActiveDevice(devicesCache);
-  if (!active || active.state !== "booted" || !active.serial) {
-    json(res, 409, { error: "No booted Android device" });
-    return;
-  }
-  const stream = streams.get(active.serial);
-  const current = stream?.current();
-  if (!stream || !current || current.placeholder) {
-    json(res, 409, { error: "No simulator picture yet" });
-    return;
-  }
-  const clientSeqHeader = req.headers[SURFACE_FRAME_SEQ_HEADER];
-  const clientSeq = typeof clientSeqHeader === "string" ? Number.parseInt(clientSeqHeader, 10) : 0;
-  if (clientSeq > 0 && current.seq > 0 && Math.abs(current.seq - clientSeq) > 120) {
-    json(res, 409, { error: "Stale frame" });
-    return;
-  }
-  await dispatchSurfaceEvents({
-    events: batch.events,
-    session: stream.getScrcpySession(),
-    serial: active.serial,
-    screenWidth: current.width,
-    screenHeight: current.height,
-    state: surfaceInputState
-  });
-  res.writeHead(204).end();
-}
-async function handlePageFrame(res, url) {
-  const serialParam = url.searchParams.get("serial") ?? "";
-  const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
-  const reqWait = Number.parseInt(url.searchParams.get("wait") ?? "0", 10) || 0;
-  const waitMs = Math.max(0, Math.min(1e4, reqWait));
-  if (devicesCache.length === 0) {
-    await refreshDevices(false);
-  }
-  const target = devicesCache.find((d) => d.id === serialParam || d.serial === serialParam);
-  if (!target || target.state !== "booted" || !target.serial) {
-    res.writeHead(204).end();
-    return;
-  }
-  const abortCtrl = new AbortController;
-  res.on("close", () => abortCtrl.abort());
-  const stream = streams.getOrCreate(target.serial, quality, target.label);
-  await stream.ensureStarted(quality);
-  const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
-  if (!frame) {
-    res.writeHead(204).end();
-    return;
-  }
-  const base64 = frame.bytes.toString("base64");
-  const data = putBlob(`page-${target.serial}-${frame.seq}`, base64);
-  const payload = {
-    seq: frame.seq,
-    mime: frame.mime,
-    width: frame.width,
-    height: frame.height,
-    rotation: cachedRotation,
-    data
-  };
-  json(res, 200, payload);
-}
-async function handlePageInput(req, res) {
-  const raw = await readBody(req);
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    json(res, 400, { error: "Invalid JSON" });
-    return;
-  }
-  const batch = readSurfaceInputBatch(JSON.stringify({ events: parsed.events }));
-  if (!batch) {
-    json(res, 400, { error: "Invalid input batch" });
-    return;
-  }
-  const serial = typeof parsed.serial === "string" ? parsed.serial : "";
-  const dev = devicesCache.find((d) => d.id === serial || d.serial === serial);
-  if (!dev?.serial || dev.state !== "booted") {
-    json(res, 409, { error: "Device is not booted" });
-    return;
-  }
-  const stream = streams.get(dev.serial);
-  const current = stream?.current();
-  if (!stream || !current) {
-    json(res, 409, { error: "No stream frame" });
-    return;
-  }
-  const w = typeof parsed.width === "number" && parsed.width > 0 ? parsed.width : current.width;
-  const h = typeof parsed.height === "number" && parsed.height > 0 ? parsed.height : current.height;
-  if (w !== current.width || h !== current.height) {
-    json(res, 409, { error: "Stale frame dimensions" });
-    return;
-  }
-  await dispatchSurfaceEvents({
-    events: batch.events,
-    session: stream.getScrcpySession(),
-    serial: dev.serial,
-    screenWidth: current.width,
-    screenHeight: current.height,
-    state: pageInputOf(dev.serial)
-  });
-  res.writeHead(204).end();
-}
-async function route(req, res) {
-  const url = new URL(req.url ?? "/", "http://127.0.0.1");
-  const pathname = url.pathname;
-  const method = req.method ?? "GET";
-  if (pathname === "/health") {
-    json(res, 200, { ok: true });
-    return;
-  }
-  if (method === "GET" && pathname === SURFACE_FRAME_PATH) {
-    await handleSurfaceFrame(req, res, url);
-    return;
-  }
-  if (method === "POST" && pathname === SURFACE_INPUT_PATH) {
-    await handleSurfaceInput(req, res);
-    return;
-  }
-  if (method === "POST" && pathname === SURFACE_CONTROL_PATH) {
-    const raw = await readBody(req);
-    const notice = readSurfaceControlNotice(raw);
-    if (!notice) {
-      json(res, 400, { error: "Invalid control notice" });
-      return;
-    }
-    surfaceController = notice.controller;
-    if (notice.controller !== "user") {
-      const active = pickActiveDevice(devicesCache);
-      const cur = active?.serial ? streams.get(active.serial)?.current() : null;
-      surfaceInputState.resetTouch(active?.serial ? streams.get(active.serial)?.getScrcpySession() ?? null : null, cur?.width ?? 0, cur?.height ?? 0);
-    }
-    res.writeHead(204).end();
-    return;
-  }
-  if (method === "POST" && pathname === SURFACE_RESIZE_PATH) {
-    const raw = await readBody(req);
-    if (!readSurfaceResizeRequest(raw)) {
-      json(res, 400, { error: "Invalid resize request" });
-      return;
-    }
-    json(res, 400, { error: "fixed size" });
-    return;
-  }
-  if (method === "GET" && pathname === SURFACE_CLIPBOARD_PATH) {
-    const active = pickActiveDevice(devicesCache);
-    const session = active?.serial ? streams.get(active.serial)?.getScrcpySession() ?? null : null;
-    if (!session) {
-      json(res, 404, { error: "No active scrcpy session" });
-      return;
-    }
-    const elapsed = Date.now() - surfaceInputState.lastCopyAt;
-    if (elapsed >= 0 && elapsed < 150) {
-      await new Promise((r) => setTimeout(r, 150 - elapsed));
-    }
-    const text = await session.fetchClipboard(700);
-    if (!text) {
-      json(res, 404, { error: "Clipboard empty" });
-      return;
-    }
-    json(res, 200, { text });
-    return;
-  }
-  if (method === "GET" && pathname === "/page/frame") {
-    await handlePageFrame(res, url);
-    return;
-  }
-  if (method === "POST" && pathname === "/page/input") {
-    await handlePageInput(req, res);
-    return;
-  }
-  if (method === "GET" && pathname === "/blob") {
-    const id = url.searchParams.get("id") ?? "";
-    const offset = Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0;
-    const blob = blobs.get(id);
-    if (!blob || offset < 0 || offset >= blob.length) {
-      json(res, 404, { error: "gone" });
-      return;
-    }
-    res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
-    res.end(blob.slice(offset, offset + BLOB_CHUNK));
-    return;
-  }
-  if (method === "GET" && pathname === "/state") {
-    const refresh = url.searchParams.get("refresh") === "1";
-    if (refresh || devicesCache.length === 0) {
-      await refreshDevices(true);
-    }
-    json(res, 200, buildStateSnapshot(url.searchParams.get("id")));
-    return;
-  }
-  if (method === "POST" && pathname === "/select") {
-    const body = JSON.parse(await readBody(req));
-    await refreshDevices(false);
-    if (body.id) {
-      const match = devicesCache.find((d) => d.id === body.id || d.serial === body.id);
-      if (!match) {
-        json(res, 404, { error: `Device not found: ${body.id}` });
-        return;
-      }
-      selectedId = match.id;
-      noteAction(`Selected ${match.label}`);
-      wakePlaceholderWaiters();
-      if (match.state === "booted" && match.serial) {
-        const [app, rot] = await Promise.all([
-          getAppearance(match.serial),
-          getRotation(match.serial)
-        ]);
-        cachedAppearance = app;
-        cachedRotation = rot;
-      }
-    }
-    json(res, 200, buildStateSnapshot());
-    return;
-  }
-  if (method === "POST" && pathname === "/boot") {
-    const body = JSON.parse(await readBody(req));
-    await refreshDevices(false);
-    let avdName = body.avdName?.trim() || null;
-    if (!avdName && body.id) {
-      const match = devicesCache.find((d) => d.id === body.id || d.avdName === body.id);
-      avdName = match?.avdName ?? (body.id.startsWith("avd:") ? body.id.slice(4) : null);
-    }
-    if (!avdName) {
-      const active = pickActiveDevice(devicesCache);
-      avdName = active?.avdName ?? null;
-    }
-    if (!avdName) {
-      json(res, 400, { error: "Select an AVD to boot." });
-      return;
-    }
-    bootingAvds.add(avdName);
-    try {
-      const booted = await bootAvd(avdName, { headless: true });
-      if (body.select !== false)
-        selectedId = booted.id;
-      noteAction(`Booted ${booted.label}`);
-      await refreshDevices(true);
-      wakePlaceholderWaiters();
-      json(res, 200, buildStateSnapshot());
-    } finally {
-      bootingAvds.delete(avdName);
-    }
-    return;
-  }
-  if (method === "POST" && pathname === "/shutdown") {
-    const body = JSON.parse(await readBody(req));
-    const serial = resolveSerialTarget(body.id);
-    await streams.stop(serial);
-    const msg = await shutdownDevice(serial);
-    noteAction(msg);
-    await refreshDevices(false);
-    wakePlaceholderWaiters();
-    json(res, 200, buildStateSnapshot());
-    return;
-  }
-  if (method === "POST" && pathname === "/button") {
-    const body = JSON.parse(await readBody(req));
-    const serial = resolveSerialTarget(body.id);
-    const session = streams.get(serial)?.getScrcpySession() ?? null;
-    const keyMap = {
-      back: KEYCODE_BACK,
-      home: KEYCODE_HOME,
-      recents: KEYCODE_APP_SWITCH,
-      power: KEYCODE_POWER,
-      lock: KEYCODE_POWER,
-      volume_up: KEYCODE_VOLUME_UP,
-      volume_down: KEYCODE_VOLUME_DOWN
-    };
-    const keycode = keyMap[String(body.name ?? "").toLowerCase()];
-    if (!keycode) {
-      json(res, 400, { error: `Unknown button: ${String(body.name)}` });
-      return;
-    }
-    await injectAndroidKey(serial, keycode, session);
-    noteAction(`Pressed ${body.name}`);
-    json(res, 200, buildStateSnapshot(body.id));
-    return;
-  }
-  if (method === "POST" && pathname === "/rotate") {
-    const body = JSON.parse(await readBody(req) || "{}");
-    const serial = resolveSerialTarget(body.id);
-    cachedRotation = await setRotation(serial, body.rotation);
-    noteAction(`Rotated to ${cachedRotation}°`);
-    json(res, 200, buildStateSnapshot(body.id));
-    return;
-  }
-  if (method === "POST" && pathname === "/appearance") {
-    const body = JSON.parse(await readBody(req) || "{}");
-    const serial = resolveSerialTarget(body.id);
-    const nextMode = body.mode ?? (cachedAppearance === "dark" ? "light" : "dark");
-    cachedAppearance = await setAppearance(serial, nextMode);
-    noteAction(`Appearance: ${cachedAppearance}`);
-    json(res, 200, buildStateSnapshot(body.id));
-    return;
-  }
-  if (method === "POST" && pathname === "/quality") {
-    const body = JSON.parse(await readBody(req) || "{}");
-    if (body.value === "full" || body.value === "balanced" || body.value === "fast") {
-      quality = body.value;
-      const active = pickActiveDevice(devicesCache);
-      if (active?.serial) {
-        const s = streams.get(active.serial);
-        if (s)
-          await s.ensureStarted(quality);
-      }
-      noteAction(`Stream quality: ${quality}`);
-    }
-    json(res, 200, buildStateSnapshot());
-    return;
-  }
-  if (method === "POST" && pathname === "/frame") {
-    const body = JSON.parse(await readBody(req) || "{}");
-    framed = body.on !== false;
-    json(res, 200, buildStateSnapshot());
-    return;
-  }
-  if (method === "POST" && pathname === "/open-url") {
-    const body = JSON.parse(await readBody(req));
-    const serial = resolveSerialTarget(body.id);
-    const msg = await openUrl(serial, String(body.url ?? ""));
-    noteAction(`Opened ${body.url}`);
-    json(res, 200, { ...buildStateSnapshot(body.id), detail: msg });
-    return;
-  }
-  if (method === "POST" && pathname === "/install-apk") {
-    const body = JSON.parse(await readBody(req));
-    const serial = resolveSerialTarget(body.id);
-    const msg = await installApk(serial, String(body.apkPath ?? ""));
-    noteAction("Installed APK");
-    json(res, 200, { ...buildStateSnapshot(body.id), detail: msg });
-    return;
-  }
-  if (method === "GET" && pathname === "/status") {
-    await refreshDevices(false);
-    json(res, 200, buildStatusView(buildStateSnapshot()));
-    return;
-  }
-  if (method === "POST" && pathname === "/status") {
-    const body = JSON.parse(await readBody(req) || "{}");
-    const actionId = String(body.id ?? "");
-    if (devicesCache.length === 0) {
-      await refreshDevices(false);
-    }
-    const target = resolveStatusAction(actionId, devicesCache);
-    if (!target) {
-      json(res, 404, {
-        error: "Device is no longer available.",
-        message: "Device is no longer available."
-      });
-      return;
-    }
-    if (target.kind === "boot") {
-      const avd = target.avdName;
-      bootingAvds.add(avd);
-      try {
-        const booted = await bootAvd(avd, { headless: true });
-        selectedId = booted.id;
-        wakePlaceholderWaiters();
-      } finally {
-        bootingAvds.delete(avd);
-      }
-    } else {
-      const serial = target.serial;
-      await streams.stop(serial);
-      await shutdownDevice(serial);
-      wakePlaceholderWaiters();
-    }
-    await refreshDevices(true);
-    json(res, 200, buildStatusView(buildStateSnapshot()));
-    return;
-  }
-  if (method === "POST" && pathname === "/agent/tool") {
-    const reqBody = JSON.parse(await readBody(req));
-    agentActiveUntil = Date.now() + SURFACE_AGENT_HOLD_MS;
-    const active = pickActiveDevice(devicesCache);
-    const data = await executeAgentTool(reqBody.tool, reqBody.input ?? {}, {
-      preferredSerial: active?.serial ?? null,
-      onSelectDevice: (id) => {
-        selectedId = id;
-        wakePlaceholderWaiters();
-      },
-      onDeviceListChanged: () => {
-        refreshDevices(true);
-      },
-      onScrcpyTap: async (serial, x, y, holdMs = 45) => {
-        const stream = streams.get(serial);
-        const session = stream?.getScrcpySession();
-        const cur = stream?.current();
-        if (!session || !cur || cur.width <= 0 || cur.height <= 0)
-          return false;
-        const dev = devicesCache.find((d) => d.serial === serial);
-        const sx = dev?.screenWidth && dev.screenWidth > 0 ? Math.round(x / dev.screenWidth * cur.width) : x;
-        const sy = dev?.screenHeight && dev.screenHeight > 0 ? Math.round(y / dev.screenHeight * cur.height) : y;
-        const ok1 = session.sendControl(encodeTouchEvent({
-          action: AMOTION_ACTION_DOWN,
-          pointerId: 1n,
-          x: sx,
-          y: sy,
-          screenWidth: cur.width,
-          screenHeight: cur.height
-        }));
-        await new Promise((r) => setTimeout(r, Math.max(40, holdMs)));
-        const ok2 = session.sendControl(encodeTouchEvent({
-          action: AMOTION_ACTION_UP,
-          pointerId: 1n,
-          x: sx,
-          y: sy,
-          screenWidth: cur.width,
-          screenHeight: cur.height
-        }));
-        return ok1 && ok2;
-      },
-      onScrcpyText: async (serial, text) => {
-        const session = streams.get(serial)?.getScrcpySession();
-        if (!session)
-          return false;
-        return session.sendControl(encodeTextEvent(text));
-      },
-      onScrcpyKey: async (serial, keycode) => {
-        const session = streams.get(serial)?.getScrcpySession();
-        if (!session)
-          return false;
-        await injectAndroidKey(serial, keycode, session);
-        return true;
-      }
-    });
-    json(res, 200, { ok: true, data });
-    return;
-  }
-  json(res, 404, { error: `Not found: ${pathname}` });
-}
-var server = http.createServer((req, res) => {
-  if (!token || req.headers.authorization !== `Bearer ${token}`) {
-    res.writeHead(401).end();
-    return;
-  }
-  route(req, res).catch((err) => {
-    const message = err instanceof Error ? err.message : String(err);
-    if (!res.headersSent) {
-      json(res, 500, { error: message, message });
-    } else {
-      res.end();
-    }
-  });
-});
+var service = createSimulatorService({ token, host });
 var pollTimer = setInterval(() => {
-  refreshDevices(false);
+  service.refreshDevices(false);
 }, 8000);
 pollTimer.unref();
 var cleanup = async () => {
   clearInterval(pollTimer);
   clearServiceDiscovery(process.pid);
-  await streams.stopAll();
-  server.close();
+  await service.stop();
 };
 process.on("SIGTERM", () => {
   cleanup().finally(() => process.exit(0));
@@ -4174,8 +4674,8 @@ process.on("SIGTERM", () => {
 process.on("SIGINT", () => {
   cleanup().finally(() => process.exit(0));
 });
-server.listen(port, "127.0.0.1", () => {
-  const addr = server.address();
+service.server.listen(port, "127.0.0.1", () => {
+  const addr = service.server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
   if (actualPort > 0 && token) {
     writeServiceDiscovery({
@@ -4185,5 +4685,5 @@ server.listen(port, "127.0.0.1", () => {
       startedAt: Date.now()
     });
   }
-  refreshDevices(true);
+  service.refreshDevices(true);
 });

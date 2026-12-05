@@ -23,11 +23,11 @@ Streams local Android emulators (AVDs) and connected ADB devices (USB or TCP) li
 
 The **Android Simulator** toolbar docks above OpenChamber's live device screen:
 
-- **Device picker**: Switch between configured AVDs, running emulators, USB devices, and TCP ADB targets (showing state and API level).
-- **Power lifecycle**: **Boot** an offline AVD (headless), **Off** a running emulator, or **Unplug** a TCP device.
+- **Device picker**: Switch between configured AVDs, running emulators, USB devices, and TCP ADB targets (showing state and API level), or connect a TCP `host:port` target directly (saved targets auto-reconnect on startup until unplugged/disconnected).
+- **Power lifecycle**: **Boot** an offline AVD (headless), **Off** a running or offline emulator, or **Unplug** a TCP device (including `offline` / `unauthorized` TCP targets).
 - **Navigation & hardware**: **Back**, **Home**, **Recents**, **Rotate**, **Dark** / **Light** appearance toggle, and **Power**.
 - **Stream quality**: Cycle between `1:1` (full resolution), `1:2` (balanced, `1080px` max), and `1:3` (fast, `720px` max).
-- **`APK / URL` drawer**: Expand to **Install APK** from a local path (supports `~/`) or **Open URL** (web URLs and deep links).
+- **`APK / URL` (`APK / URL / TCP`) drawer**: Expand to **Install APK** from a local path (supports `~/`) or **Open URL** (web URLs and deep links), plus **Connect** TCP targets from the multi-tile page.
 - **Status badge**: Shows live FPS, `Agent` while an agent tool is driving the device, `Booting`, `No adb`, or the current device state.
 
 Click, drag, scroll, type, paste, or copy (`Ctrl`/`Cmd+C` syncs the Android clipboard) directly on the screen. Streams stop automatically after 45 seconds without an active viewer.
@@ -55,7 +55,7 @@ The **Android Simulator** section in Work Status shows:
 - **OpenCode tools**:
   - `android_device`: `list`, `select`, `connect` (`host:port`), `boot` (`avd`, `headless`, `cold`), `shutdown`, `launch`, `stop_app`, `clear_data`, `rotate` (`0`/`90`/`180`/`270`), `appearance` (`light`/`dark`), `open_url`, `install_apk` (`apkPath`, `apkPaths`, `grantPermissions`), and `diagnose` (`attemptFix`).
   - `android_input`: `tap`, `long_press`, `swipe`, `scroll` (`direction`, `until`, `maxScrolls`), `text` (`clearFirst`, `submit`), `key`, `back`, `home`, `recents`, `power`, and `sequence` (up to 30 batched steps including `wait`). Targets `#N` node indices from the latest layout, semantic `selector` (`waitMs`, `match`), pixel coordinates, or `normalized: true` (`0..1`) coordinates.
-  - `android_inspect`: `layout` (`annotate`, `tree`, `includeAll`, `maxNodes`), `screenshot` (writes PNG files under `/tmp/opencode/`), and `logcat` (`lines`, `filter`, `clear`).
+  - `android_inspect`: `layout` (`annotate`, `tree`, `includeAll`, `maxNodes`), `screenshot` (writes PNG files under `/tmp/opencode/android-sim/<serial>/`), and `logcat` (`lines`, `filter`, `clear`).
 
 ### How the pieces fit together
 

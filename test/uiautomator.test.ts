@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import { parseAdbDevicesOutput } from '../src/core/adb.ts';
-import { resolveScreenshotPath, withDeviceLock } from '../src/core/controller.ts';
+import { diagnoseEnvironment, parseAdbDevicesOutput } from '../src/core/adb.ts';
+import {
+  resolveBootedSerialFromDevices,
+  resolveDiagnoseSerialFromDevices,
+  resolveScreenshotPath,
+  withDeviceLock,
+} from '../src/core/controller.ts';
 import { matchUiNodes, parseUiHierarchyXml } from '../src/core/uiautomator.ts';
+import type { AndroidDevice } from '../src/shared/types.ts';
 
 describe('parseUiHierarchyXml', () => {
   test('extracts interactive & labeled nodes, hierarchy depth, hidden/offScreen flags, and decoded entities', () => {
@@ -88,20 +94,122 @@ describe('withDeviceLock', () => {
 });
 
 describe('resolveScreenshotPath', () => {
-  test('generates timestamped default path under /tmp/opencode when filename omitted', () => {
-    const out = resolveScreenshotPath('emulator-5554');
-    expect(out).toMatch(/^\/tmp\/opencode\/android-sim-emulator-5554-\d+\.png$/);
+  test('generates unique per-device paths under /tmp/opencode/android-sim/<serial> when filename omitted', () => {
+    const out1 = resolveScreenshotPath('emulator-5554');
+    const out2 = resolveScreenshotPath('emulator-5554');
+    expect(out1).toMatch(/^\/tmp\/opencode\/android-sim\/emulator-5554\/screenshot-\d+-\d+-\d+\.png$/);
+    expect(out2).toMatch(/^\/tmp\/opencode\/android-sim\/emulator-5554\/screenshot-\d+-\d+-\d+\.png$/);
+    expect(out1).not.toBe(out2);
   });
 
-  test('normalizes plain filenames and appends .png under /tmp/opencode', () => {
-    expect(resolveScreenshotPath('emulator-5554', 'home_light')).toBe('/tmp/opencode/home_light.png');
-    expect(resolveScreenshotPath('emulator-5554', 'home_dark.png')).toBe('/tmp/opencode/home_dark.png');
+  test('isolates custom filenames into per-device subdirectories and appends .png', () => {
+    expect(resolveScreenshotPath('emulator-5554', 'home_light')).toBe(
+      '/tmp/opencode/android-sim/emulator-5554/home_light.png',
+    );
+    expect(resolveScreenshotPath('emulator-5554', 'home_dark.png')).toBe(
+      '/tmp/opencode/android-sim/emulator-5554/home_dark.png',
+    );
+    expect(resolveScreenshotPath('100.71.193.2:5555', 'home_light.png')).toBe(
+      '/tmp/opencode/android-sim/100.71.193.2_5555/home_light.png',
+    );
+    expect(resolveScreenshotPath('..', 'safe.png')).toBe(
+      '/tmp/opencode/android-sim/device/safe.png',
+    );
   });
 
   test('rejects path traversal, slashes, and invalid characters', () => {
     expect(() => resolveScreenshotPath('emulator-5554', '../escape.png')).toThrow();
     expect(() => resolveScreenshotPath('emulator-5554', 'sub/dir.png')).toThrow();
     expect(() => resolveScreenshotPath('emulator-5554', 'bad name.png')).toThrow();
+  });
+});
+
+function sampleDevice(overrides: Partial<AndroidDevice>): AndroidDevice {
+  return {
+    id: 'emulator-5554',
+    serial: 'emulator-5554',
+    avdName: 'Pixel_10',
+    label: 'Pixel_10 (emulator-5554)',
+    kind: 'emulator',
+    state: 'booted',
+    model: 'Pixel 10',
+    apiLevel: '35',
+    transport: 'local',
+    screenWidth: 1080,
+    screenHeight: 2400,
+    ...overrides,
+  };
+}
+
+describe('multi-device serial resolution', () => {
+  const emu = sampleDevice({});
+  const tcp = sampleDevice({
+    id: '100.71.193.2:5555',
+    serial: '100.71.193.2:5555',
+    avdName: null,
+    label: '100.71.193.2:5555',
+    kind: 'device',
+    transport: 'tcp',
+  });
+  const offAvd = sampleDevice({
+    id: 'avd:Pixel_9',
+    serial: null,
+    avdName: 'Pixel_9',
+    label: 'Pixel_9',
+    kind: 'avd',
+    state: 'off',
+    transport: 'avd',
+  });
+  const offlineEmu = sampleDevice({
+    id: 'emulator-5556',
+    serial: 'emulator-5556',
+    avdName: null,
+    label: 'emulator-5556',
+    state: 'offline',
+  });
+
+  test('requires explicit serial or session binding when multiple devices are booted', () => {
+    expect(() => resolveBootedSerialFromDevices(undefined, null, [emu, tcp])).toThrow(
+      /Multiple booted Android devices/,
+    );
+    expect(resolveBootedSerialFromDevices('100.71.193.2', null, [emu, tcp])).toBe('100.71.193.2:5555');
+    expect(resolveBootedSerialFromDevices(undefined, '100.71.193.2:5555', [emu, tcp])).toBe(
+      '100.71.193.2:5555',
+    );
+  });
+
+  test('fails loudly instead of switching devices when a session-bound device goes offline', () => {
+    expect(() =>
+      resolveBootedSerialFromDevices(undefined, 'emulator-5556', [tcp, offlineEmu]),
+    ).toThrow(/Session-bound device "emulator-5556" is currently offline/);
+  });
+
+  test('surfaces state-specific errors for non-booted requested devices', () => {
+    expect(() => resolveBootedSerialFromDevices('avd:Pixel_9', null, [emu, offAvd])).toThrow(
+      /AVD "Pixel_9" is off/,
+    );
+    expect(() => resolveBootedSerialFromDevices('emulator-5556', null, [emu, offlineEmu])).toThrow(
+      /currently offline/,
+    );
+  });
+
+  test('resolveDiagnoseSerialFromDevices refuses ambiguous multi-device guess and honors bindings', async () => {
+    expect(() => resolveDiagnoseSerialFromDevices(undefined, null, [emu, tcp])).toThrow(
+      /Specify "serial" for diagnose/,
+    );
+    expect(resolveDiagnoseSerialFromDevices(undefined, '100.71.193.2:5555', [emu, tcp])).toBe(
+      '100.71.193.2:5555',
+    );
+    expect(resolveDiagnoseSerialFromDevices('emulator-5554', null, [emu, tcp])).toBe('emulator-5554');
+    // Explicit off AVD alongside booted device resolves undefined and diagnoseEnvironment skips probing
+    expect(resolveDiagnoseSerialFromDevices('avd:Pixel_9', null, [emu, offAvd])).toBeUndefined();
+    expect(resolveDiagnoseSerialFromDevices(undefined, null, [offAvd])).toBeUndefined();
+
+    const diag = await diagnoseEnvironment(
+      {},
+      { sdkRoot: null, adb: null, emulator: null, scrcpyServer: null, ffmpeg: null },
+    );
+    expect(diag.deviceProbe).toBeNull();
   });
 });
 

@@ -2,6 +2,49 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path3 from "node:path";
 
+// src/shared/devices.ts
+function normalizeTcpAddress(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed)
+    return "";
+  if (trimmed.startsWith("[")) {
+    return trimmed.includes("]:") ? trimmed : `${trimmed}:5555`;
+  }
+  const colonCount = (trimmed.match(/:/g) ?? []).length;
+  if (colonCount === 0)
+    return `${trimmed}:5555`;
+  return trimmed;
+}
+function findDeviceMatch(devices, idOrSerial) {
+  const wanted = idOrSerial.trim();
+  if (!wanted)
+    return null;
+  const direct = devices.find((d) => d.id === wanted || d.serial === wanted);
+  if (direct)
+    return direct;
+  if (wanted.startsWith("avd:")) {
+    const avd = wanted.slice(4);
+    const byAvd = devices.find((d) => d.avdName === avd);
+    if (byAvd)
+      return byAvd;
+  }
+  const norm = normalizeTcpAddress(wanted);
+  if (norm && norm !== wanted) {
+    const byNorm = devices.find((d) => d.id === norm || d.serial === norm);
+    if (byNorm)
+      return byNorm;
+  }
+  return null;
+}
+function canStopOrDisconnectDevice(dev) {
+  if (!dev?.serial)
+    return false;
+  if (dev.transport === "tcp") {
+    return dev.state === "booted" || dev.state === "booting" || dev.state === "offline" || dev.state === "unauthorized";
+  }
+  return dev.kind === "emulator" && (dev.state === "booted" || dev.state === "offline");
+}
+
 // src/core/adb.ts
 import { accessSync, constants, existsSync as existsSync2, openSync, readFileSync } from "node:fs";
 import os2 from "node:os";
@@ -287,7 +330,15 @@ async function queryApiLevel(serial, bins = resolveBinaries()) {
   const val = res.stdout.trim();
   return /^\d+$/.test(val) ? val : null;
 }
+var pendingBoots = new Map;
+async function ensureAdbServerRunning(bins = resolveBinaries()) {
+  if (!bins.adb)
+    return false;
+  const res = await execText(bins.adb, ["start-server"], { timeoutMs: 6000 });
+  return res.code === 0;
+}
 async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) {
+  const activeBootingAvds = new Set([...bootingAvds, ...pendingBoots.keys()]);
   const [avds, adbRes] = await Promise.all([
     listAvds(bins),
     bins.adb ? execText(bins.adb, ["devices", "-l"], { timeoutMs: 4000 }) : Promise.resolve(null)
@@ -349,7 +400,7 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
       avdName: avd.avdName,
       label: avd.avdName,
       kind: "avd",
-      state: bootingAvds.has(avd.avdName) ? "booting" : "off",
+      state: activeBootingAvds.has(avd.avdName) ? "booting" : "off",
       model: avd.model,
       apiLevel: avd.apiLevel,
       transport: "avd",
@@ -374,7 +425,7 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
   devices.sort((a, b) => rank(a.state) - rank(b.state) || a.label.localeCompare(b.label));
   return devices;
 }
-async function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
+async function bootAvdInternal(avdName, options = {}, bins = resolveBinaries()) {
   if (!bins.emulator) {
     throw new Error("Android emulator binary not found (checked ANDROID_HOME/emulator/emulator).");
   }
@@ -406,6 +457,18 @@ async function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
     await new Promise((r) => setTimeout(r, 1200));
   }
   throw new Error(`Timed out waiting for AVD "${avdName}" to finish booting.`);
+}
+function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
+  const existing = pendingBoots.get(avdName);
+  if (existing)
+    return existing;
+  const promise = bootAvdInternal(avdName, options, bins).finally(() => {
+    if (pendingBoots.get(avdName) === promise) {
+      pendingBoots.delete(avdName);
+    }
+  });
+  pendingBoots.set(avdName, promise);
+  return promise;
 }
 async function shutdownDevice(serial, bins = resolveBinaries()) {
   if (!bins.adb)
@@ -490,6 +553,16 @@ ${res.stderr}`.trim();
   }
   return combined;
 }
+function validateAdbConnectOutput(stdout, stderr, exitCode, target) {
+  const out = `${stdout}
+${stderr}`.trim();
+  const hasConnectedLine = /^(?:already\s+)?connected to\s+/im.test(out);
+  const hasErrorLine = /^(?:adb:\s*)?(?:failed|unable|cannot|bad port|missing port|empty address|invalid|error[:\s])/im.test(out);
+  if (exitCode !== 0 || hasErrorLine || !hasConnectedLine) {
+    throw new Error(out || `adb connect ${target} failed.`);
+  }
+  return out;
+}
 async function connectTcpDevice(address, bins = resolveBinaries()) {
   if (!bins.adb)
     throw new Error("adb binary not found.");
@@ -497,12 +570,7 @@ async function connectTcpDevice(address, bins = resolveBinaries()) {
   if (!target)
     throw new Error('"address" (host:port) is required.');
   const res = await execText(bins.adb, ["connect", target], { timeoutMs: 1e4 });
-  const out = `${res.stdout}
-${res.stderr}`.trim();
-  if (res.code !== 0 || /failed|unable|refused/i.test(out)) {
-    throw new Error(out || `adb connect ${target} failed.`);
-  }
-  return out;
+  return validateAdbConnectOutput(res.stdout, res.stderr, res.code, target);
 }
 async function launchApp(serial, packageName, activity, bins = resolveBinaries()) {
   if (!bins.adb)
@@ -686,8 +754,8 @@ async function diagnoseEnvironment(options = {}, bins = resolveBinaries()) {
     bins.emulator ? execText(bins.emulator, ["-version"], { timeoutMs: 4000, env: androidToolEnv(bins.sdkRoot) }) : Promise.resolve(null),
     bins.ffmpeg ? execText(bins.ffmpeg, ["-version"], { timeoutMs: 3000 }) : Promise.resolve(null)
   ]);
-  const devices = await discoverDevices(new Set, bins);
-  const target = options.serial ? devices.find((d) => d.serial === options.serial || d.id === options.serial) : devices.find((d) => d.state === "booted");
+  const devices = await discoverDevices(options.bootingAvds ?? new Set, bins);
+  const target = options.serial ? findDeviceMatch(devices, options.serial) : null;
   let deviceProbe = null;
   if (target?.serial && target.state === "booted") {
     if (options.attemptFix && bins.adb) {
@@ -1202,40 +1270,52 @@ async function annotateScreenshotPng(png, nodes) {
 
 // src/core/controller.ts
 var TEMP_DIR = "/tmp/opencode";
+var ARTIFACT_SUBDIR = "android-sim";
 var KEYCODE_DEL = 67;
 var KEYCODE_ENTER = 66;
 var KEYCODE_MOVE_END = 123;
 var SAFE_SCREENSHOT_NAME_RE = /^[A-Za-z0-9._-]+$/;
-function ensureTempDir() {
-  mkdirSync(TEMP_DIR, { recursive: true });
-  return TEMP_DIR;
+var artifactSeq = 0;
+function nextArtifactSeq() {
+  artifactSeq = (artifactSeq + 1) % 1e6;
+  return artifactSeq;
 }
 function safeSerialTag(serial) {
-  return serial.replace(/[^A-Za-z0-9_.-]/g, "_");
+  const cleaned = serial.replace(/[^A-Za-z0-9_.-]/g, "_");
+  if (!cleaned || /^\.+$/.test(cleaned))
+    return "device";
+  return cleaned;
+}
+function ensureDeviceTempDir(serial) {
+  const dir = path3.join(TEMP_DIR, ARTIFACT_SUBDIR, safeSerialTag(serial));
+  mkdirSync(dir, { recursive: true });
+  return dir;
 }
 function resolveScreenshotPath(serial, rawFilename) {
-  const dir = ensureTempDir();
   if (rawFilename === undefined || rawFilename === null) {
-    return path3.join(dir, `android-sim-${safeSerialTag(serial)}-${Date.now()}.png`);
+    const dir = ensureDeviceTempDir(serial);
+    return path3.join(dir, `screenshot-${Date.now()}-${process.pid}-${nextArtifactSeq()}.png`);
   }
   if (typeof rawFilename !== "string") {
     throw new Error("filename must be a string when provided.");
   }
   const trimmed = rawFilename.trim();
   if (!trimmed) {
-    return path3.join(dir, `android-sim-${safeSerialTag(serial)}-${Date.now()}.png`);
+    const dir = ensureDeviceTempDir(serial);
+    return path3.join(dir, `screenshot-${Date.now()}-${process.pid}-${nextArtifactSeq()}.png`);
   }
   if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\x00") || trimmed === "." || trimmed === ".." || trimmed.includes("..")) {
-    throw new Error('filename must be a plain file name under /tmp/opencode/ (no path separators or "..").');
+    throw new Error(`filename must be a plain file name under /tmp/opencode/${ARTIFACT_SUBDIR}/<serial>/ (no path separators or "..").`);
   }
   if (!SAFE_SCREENSHOT_NAME_RE.test(trimmed)) {
     throw new Error('filename may only contain letters, digits, ".", "_", and "-".');
   }
   const withExt = trimmed.toLowerCase().endsWith(".png") ? trimmed : `${trimmed}.png`;
+  const dir = ensureDeviceTempDir(serial);
   const resolved = path3.resolve(dir, withExt);
   const resolvedDir = path3.resolve(dir);
   if (!resolved.startsWith(`${resolvedDir}${path3.sep}`)) {
-    throw new Error("filename resolved outside /tmp/opencode/.");
+    throw new Error(`filename resolved outside /tmp/opencode/${ARTIFACT_SUBDIR}/.`);
   }
   return resolved;
 }
@@ -1301,30 +1381,80 @@ function resolveKeycodeNumber(raw) {
   }
   throw new Error(`Unknown Android keycode: ${String(raw)}`);
 }
-async function resolveBootedSerial(requestedSerial, preferredSerial) {
-  const devices = await discoverDevices();
+function findMatchedDevice(devices, wanted) {
+  return findDeviceMatch(devices, wanted) ?? devices.find((d) => d.avdName === wanted) ?? null;
+}
+function resolveBootedSerialFromDevices(requestedSerial, preferredSerial, devices) {
   const booted = devices.filter((d) => d.state === "booted" && d.serial);
   if (typeof requestedSerial === "string" && requestedSerial.trim()) {
     const wanted = requestedSerial.trim();
-    const match = booted.find((d) => d.serial === wanted || d.id === wanted || d.avdName === wanted);
-    if (!match?.serial) {
-      throw new Error(`Device "${wanted}" is not booted or not found.`);
+    const match = findMatchedDevice(booted, wanted);
+    if (match?.serial) {
+      return match.serial;
     }
-    return match.serial;
+    const existing = findMatchedDevice(devices, wanted);
+    if (existing) {
+      if (existing.state === "off") {
+        throw new Error(`AVD "${existing.avdName ?? wanted}" is off. Call android_device({ action: "boot", avd: "${existing.avdName ?? wanted}" }) first.`);
+      }
+      if (existing.state === "booting") {
+        throw new Error(`Device "${wanted}" (${existing.serial ?? existing.id}) is still booting; wait and retry.`);
+      }
+      const id = existing.serial ?? existing.id;
+      throw new Error(`Device "${wanted}" (${id}) is currently ${existing.state}. Check ADB connection or run android_device({ action: "diagnose", serial: "${id}", attemptFix: true }).`);
+    }
+    throw new Error(`Device "${wanted}" is not booted or not found.`);
   }
   if (preferredSerial) {
-    const pref = booted.find((d) => d.serial === preferredSerial || d.id === preferredSerial);
+    const pref = findMatchedDevice(booted, preferredSerial);
     if (pref?.serial)
       return pref.serial;
+    const existing = findMatchedDevice(devices, preferredSerial);
+    throw new Error(`Session-bound device "${preferredSerial}" is ${existing ? `currently ${existing.state}` : "not connected"}. Specify "serial" or re-bind this session with android_device({ action: "select", serial: "..." }).`);
   }
   if (booted.length === 1 && booted[0]?.serial) {
     return booted[0].serial;
   }
   if (booted.length === 0) {
-    const offAvds = devices.filter((d) => d.kind === "avd" && d.avdName).map((d) => d.avdName);
-    throw new Error(offAvds.length > 0 ? `No Android device is booted. Available AVDs: ${offAvds.join(", ")}. Call android_device with action="boot" first.` : "No booted Android emulator or ADB device found.");
+    const nonBooted = devices.filter((d) => d.state === "booting" || d.state === "offline" || d.state === "unauthorized").map((d) => `${d.serial ?? d.id} [${d.state}]`);
+    const offAvds = devices.filter((d) => d.kind === "avd" && d.state === "off" && d.avdName).map((d) => d.avdName);
+    const parts = ["No Android device is booted."];
+    if (nonBooted.length > 0) {
+      parts.push(`Detected non-booted devices: ${nonBooted.join(", ")}.`);
+    }
+    if (offAvds.length > 0) {
+      parts.push(`Available AVDs: ${offAvds.join(", ")}. Call android_device with action="boot" first.`);
+    }
+    throw new Error(parts.join(" "));
   }
-  throw new Error(`Multiple booted Android devices found (${booted.map((d) => d.serial).join(", ")}). Specify "serial".`);
+  throw new Error(`Multiple booted Android devices found (${booted.map((d) => d.serial).join(", ")}). Specify "serial" or bind this session with android_device({ action: "select", serial: "..." }).`);
+}
+function resolveDiagnoseSerialFromDevices(requestedSerial, preferredSerial, devices) {
+  if (typeof requestedSerial === "string" && requestedSerial.trim()) {
+    const wanted = requestedSerial.trim();
+    const match = findMatchedDevice(devices, wanted);
+    if (match)
+      return match.serial ?? undefined;
+    return wanted.startsWith("avd:") ? undefined : wanted;
+  }
+  if (preferredSerial) {
+    const match = findMatchedDevice(devices, preferredSerial);
+    if (match)
+      return match.serial ?? undefined;
+    return preferredSerial.startsWith("avd:") ? undefined : preferredSerial;
+  }
+  const booted = devices.filter((d) => d.state === "booted" && d.serial);
+  if (booted.length === 1 && booted[0]?.serial) {
+    return booted[0].serial;
+  }
+  if (booted.length > 1) {
+    throw new Error(`Multiple booted Android devices found (${booted.map((d) => d.serial).join(", ")}). Specify "serial" for diagnose or bind this session with android_device({ action: "select", serial: "..." }).`);
+  }
+  return;
+}
+async function resolveBootedSerial(requestedSerial, preferredSerial, bins = resolveBinaries(), bootingAvds = new Set) {
+  const devices = await discoverDevices(bootingAvds, bins);
+  return resolveBootedSerialFromDevices(requestedSerial, preferredSerial, devices);
 }
 function summarizeNode(n) {
   const label = n.text || n.contentDesc || n.resourceId || n.className.split(".").pop() || "node";
@@ -1586,11 +1716,12 @@ async function runSingleInputStep(serial, step, ctx, bins) {
 }
 async function executeAgentTool(tool, input, ctx = {}) {
   const bins = resolveBinaries();
+  const bootingAvds = ctx.bootingAvds ?? new Set;
   if (tool === "android_device") {
     const action = String(input.action ?? "list");
     switch (action) {
       case "list": {
-        const devices = await discoverDevices(new Set, bins);
+        const devices = await discoverDevices(bootingAvds, bins);
         return {
           devices,
           selectedSerial: ctx.preferredSerial ?? null,
@@ -1606,8 +1737,8 @@ async function executeAgentTool(tool, input, ctx = {}) {
         const id = String(input.serial ?? input.avd ?? "").trim();
         if (!id)
           throw new Error('Provide "serial" or "avd" to select.');
-        const devices = await discoverDevices(new Set, bins);
-        const match = devices.find((d) => d.id === id || d.serial === id || d.avdName === id);
+        const devices = await discoverDevices(bootingAvds, bins);
+        const match = findMatchedDevice(devices, id);
         if (!match)
           throw new Error(`Device "${id}" not found.`);
         ctx.onSelectDevice?.(match.id);
@@ -1616,11 +1747,11 @@ async function executeAgentTool(tool, input, ctx = {}) {
       case "connect": {
         const address = String(input.address ?? input.serial ?? "").trim();
         const message = await connectTcpDevice(address, bins);
-        ctx.onDeviceListChanged?.();
+        await ctx.onDeviceListChanged?.();
         return { address, message };
       }
       case "boot": {
-        const devices = await discoverDevices(new Set, bins);
+        const devices = await discoverDevices(bootingAvds, bins);
         let avdName = typeof input.avd === "string" && input.avd.trim() ? input.avd.trim() : null;
         if (!avdName && typeof input.serial === "string" && input.serial.startsWith("avd:")) {
           avdName = input.serial.slice(4);
@@ -1635,24 +1766,56 @@ async function executeAgentTool(tool, input, ctx = {}) {
             throw new Error(`Multiple AVDs found (${avds.map((d) => d.avdName).join(", ")}). Specify "avd".`);
           }
         }
-        const booted = await bootAvd(avdName, { headless: input.headless !== false, cold: input.cold === true }, bins);
+        ctx.onBootStart?.(avdName);
+        let booted;
+        try {
+          booted = await bootAvd(avdName, { headless: input.headless !== false, cold: input.cold === true }, bins);
+        } finally {
+          ctx.onBootEnd?.(avdName);
+        }
         ctx.onSelectDevice?.(booted.id);
-        ctx.onDeviceListChanged?.();
+        await ctx.onDeviceListChanged?.();
         return { device: booted };
       }
       case "shutdown": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        let serial = null;
+        const devices = await discoverDevices(bootingAvds, bins);
+        if (typeof input.serial === "string" && input.serial.trim()) {
+          const match = findMatchedDevice(devices, input.serial.trim());
+          if (match?.serial && canStopOrDisconnectDevice(match)) {
+            serial = match.serial;
+          }
+        } else if (ctx.preferredSerial) {
+          const match = findMatchedDevice(devices, ctx.preferredSerial);
+          if (match?.serial && canStopOrDisconnectDevice(match)) {
+            serial = match.serial;
+          }
+        }
+        if (!serial) {
+          serial = resolveBootedSerialFromDevices(input.serial, ctx.preferredSerial, devices);
+        }
+        const matchedDevice = findMatchedDevice(devices, serial);
+        await ctx.onBeforeShutdown?.(serial);
         const message = await shutdownDevice(serial, bins);
         lastLayoutBySerial.delete(serial);
-        ctx.onDeviceListChanged?.();
+        ctx.onAfterShutdown?.(serial, matchedDevice);
+        await ctx.onDeviceListChanged?.();
         return { serial, message };
       }
       case "diagnose": {
-        const serial = typeof input.serial === "string" && input.serial.trim() ? input.serial.trim() : ctx.preferredSerial ?? undefined;
-        return diagnoseEnvironment({ serial, attemptFix: input.attemptFix === true }, bins);
+        const attemptFix = input.attemptFix === true;
+        if (attemptFix) {
+          await ensureAdbServerRunning(bins);
+        }
+        const devices = await discoverDevices(bootingAvds, bins);
+        const serial = resolveDiagnoseSerialFromDevices(input.serial, ctx.preferredSerial, devices);
+        if (serial) {
+          return withDeviceLock(serial, () => diagnoseEnvironment({ serial, attemptFix, bootingAvds }, bins));
+        }
+        return diagnoseEnvironment({ attemptFix, bootingAvds }, bins);
       }
       case "rotate": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         return withDeviceLock(serial, async () => {
           const deg = input.rotation === 0 || input.rotation === 90 || input.rotation === 180 || input.rotation === 270 ? input.rotation : undefined;
           const rotation = await setRotation(serial, deg, bins);
@@ -1660,7 +1823,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "appearance": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         return withDeviceLock(serial, async () => {
           const mode = input.appearance === "dark" || input.appearance === "light" ? input.appearance : "dark";
           const applied = await setAppearance(serial, mode, bins);
@@ -1668,7 +1831,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "open_url": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const url = String(input.url ?? "").trim();
         if (!url)
           throw new Error('"url" is required for action="open_url".');
@@ -1678,7 +1841,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "install_apk": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const paths = Array.isArray(input.apkPaths) ? input.apkPaths.map((p) => String(p).trim()).filter(Boolean) : String(input.apkPath ?? "").trim();
         const grantPermissions = input.grantPermissions === true;
         return withDeviceLock(serial, async () => {
@@ -1687,7 +1850,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "launch": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const pkg = String(input.package ?? "").trim();
         const activity = typeof input.activity === "string" ? input.activity : undefined;
         return withDeviceLock(serial, async () => {
@@ -1696,7 +1859,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "stop_app": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const pkg = String(input.package ?? "").trim();
         return withDeviceLock(serial, async () => {
           const output = await stopApp(serial, pkg, bins);
@@ -1704,7 +1867,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
         });
       }
       case "clear_data": {
-        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+        const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
         const pkg = String(input.package ?? "").trim();
         return withDeviceLock(serial, async () => {
           const output = await clearAppData(serial, pkg, bins);
@@ -1717,7 +1880,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
   }
   if (tool === "android_input") {
     const action = String(input.action ?? "");
-    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
     return withDeviceLock(serial, async () => {
       if (action === "sequence") {
         const steps = Array.isArray(input.steps) ? input.steps : [];
@@ -1740,7 +1903,7 @@ async function executeAgentTool(tool, input, ctx = {}) {
   }
   if (tool === "android_inspect") {
     const action = String(input.action ?? "layout");
-    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial);
+    const serial = await resolveBootedSerial(input.serial, ctx.preferredSerial, bins, bootingAvds);
     return withDeviceLock(serial, async () => {
       switch (action) {
         case "screenshot": {
@@ -1784,8 +1947,8 @@ async function executeAgentTool(tool, input, ctx = {}) {
           if (input.annotate === true) {
             const png = await screencapPng(serial, bins);
             const annotated = await annotateScreenshotPng(png, flatNodes);
-            const dir = ensureTempDir();
-            annotatedPath = path3.join(dir, `android-layout-${safeSerialTag(serial)}-${Date.now()}.png`);
+            const dir = ensureDeviceTempDir(serial);
+            annotatedPath = path3.join(dir, `layout-${Date.now()}-${process.pid}-${nextArtifactSeq()}.png`);
             writeFileSync(annotatedPath, annotated);
           }
           return {
@@ -1848,13 +2011,29 @@ function exemptLocalhostFromProxy() {
     process.env[key] = existing.join(",");
   }
 }
-async function runTool(tool, input) {
+var localSessionSelections = new Map;
+function clearLocalSessionSelectionsForSerial(serial, avdName, deviceId) {
+  const norm = normalizeTcpAddress(serial);
+  const avdId = avdName ? `avd:${avdName}` : null;
+  for (const [sid, bound] of localSessionSelections) {
+    if (bound === serial || deviceId && bound === deviceId || avdId && bound === avdId || norm && normalizeTcpAddress(bound) === norm) {
+      localSessionSelections.delete(sid);
+    }
+  }
+}
+async function runTool(tool, input, context) {
+  const sessionId = typeof context?.sessionID === "string" && context.sessionID.trim() ? context.sessionID.trim() : "default";
+  if (context?.signal?.aborted) {
+    return { content: JSON.stringify({ ok: false, error: "Aborted" }) };
+  }
   const discovery = readServiceDiscovery();
   if (discovery) {
     const action = String(input.action ?? "");
     const timeoutMs = action === "boot" || action === "install_apk" || action === "sequence" || action === "scroll" ? 125000 : 30000;
     const ctrl = new AbortController;
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const onExternalAbort = () => ctrl.abort();
+    context?.signal?.addEventListener("abort", onExternalAbort, { once: true });
     try {
       const res = await fetch(`http://127.0.0.1:${discovery.port}/agent/tool`, {
         method: "POST",
@@ -1862,7 +2041,7 @@ async function runTool(tool, input) {
           "content-type": "application/json",
           authorization: `Bearer ${discovery.token}`
         },
-        body: JSON.stringify({ tool, input }),
+        body: JSON.stringify({ tool, input, sessionId }),
         signal: ctrl.signal
       });
       if (res.ok) {
@@ -1876,12 +2055,36 @@ async function runTool(tool, input) {
         const errText = await res.text().catch(() => "");
         return { content: JSON.stringify({ ok: false, error: errText || `HTTP ${res.status}` }) };
       }
-    } catch {} finally {
+    } catch (err) {
+      if (context?.signal?.aborted) {
+        return { content: JSON.stringify({ ok: false, error: "Aborted" }) };
+      }
+      if (ctrl.signal.aborted) {
+        return {
+          content: JSON.stringify({
+            ok: false,
+            error: `Android Simulator service request timed out after ${timeoutMs}ms`
+          })
+        };
+      }
+    } finally {
       clearTimeout(timer);
+      context?.signal?.removeEventListener("abort", onExternalAbort);
     }
   }
+  if (context?.signal?.aborted) {
+    return { content: JSON.stringify({ ok: false, error: "Aborted" }) };
+  }
   try {
-    const data = await executeAgentTool(tool, input);
+    const data = await executeAgentTool(tool, input, {
+      preferredSerial: localSessionSelections.get(sessionId) ?? null,
+      onSelectDevice: (id) => {
+        localSessionSelections.set(sessionId, id);
+      },
+      onAfterShutdown: (serial, matchedDevice) => {
+        clearLocalSessionSelectionsForSerial(serial, matchedDevice?.avdName ?? null, matchedDevice?.id ?? null);
+      }
+    });
     return { content: JSON.stringify(data) };
   } catch (err) {
     return {
@@ -1925,7 +2128,7 @@ var src_default = {
             },
             serial: {
               type: "string",
-              description: 'Target ADB serial (e.g. "emulator-5554") or AVD id ("avd:name").'
+              description: 'Target ADB serial (e.g. "emulator-5554" or "100.71.193.2:5555") or AVD id ("avd:name"). Required when multiple devices are booted unless this session bound one via action="select" or "boot".'
             },
             address: {
               type: "string",
@@ -1980,13 +2183,13 @@ var src_default = {
             },
             attemptFix: {
               type: "boolean",
-              description: "For diagnose: restart adb server and clear stale uiautomator dumps."
+              description: "For diagnose: ensure the adb server is running (`adb start-server`) and clear stale uiautomator dumps on the target device."
             }
           },
           required: ["action"],
           additionalProperties: false
         },
-        execute: (input) => runTool("android_device", input)
+        execute: (input, context) => runTool("android_device", input, context)
       });
       tools.add({
         name: "android_input",
@@ -2014,7 +2217,7 @@ var src_default = {
             },
             serial: {
               type: "string",
-              description: "Target ADB serial (optional when a single device is booted/selected)."
+              description: "Target ADB serial (optional when only one device is booted or this session is bound via select/boot)."
             },
             node: {
               type: ["number", "string"],
@@ -2095,11 +2298,11 @@ var src_default = {
           required: ["action"],
           additionalProperties: false
         },
-        execute: (input) => runTool("android_input", input)
+        execute: (input, context) => runTool("android_input", input, context)
       });
       tools.add({
         name: "android_inspect",
-        description: "Inspect a booted Android device: dump structured uiautomator UI hierarchy (flat or nested tree with #N indices, center coords, hidden/offScreen flags, and optional #N annotated PNG under /tmp/opencode/), capture a PNG screenshot saved under /tmp/opencode/ (returning { serial, path, width, height, currentFocus }), or read logcat.",
+        description: "Inspect a booted Android device: dump structured uiautomator UI hierarchy (flat or nested tree with #N indices, center coords, hidden/offScreen flags, and optional #N annotated PNG under /tmp/opencode/android-sim/<serial>/), capture a PNG screenshot saved under /tmp/opencode/android-sim/<serial>/ (returning { serial, path, width, height, currentFocus }), or read logcat.",
         options: { codemode: false },
         input: {
           type: "object",
@@ -2111,11 +2314,11 @@ var src_default = {
             },
             serial: {
               type: "string",
-              description: "Target ADB serial (optional when one device is booted/selected)."
+              description: "Target ADB serial (optional when only one device is booted or this session is bound via select/boot)."
             },
             filename: {
               type: "string",
-              description: 'For action="screenshot": optional output file name under /tmp/opencode/ (e.g. "screen_light.png"). Defaults to android-sim-<serial>-<timestamp>.png.'
+              description: 'For action="screenshot": optional output file name under /tmp/opencode/android-sim/<serial>/ (e.g. "screen_light.png"). Defaults to screenshot-<timestamp>-<pid>-<seq>.png.'
             },
             annotate: {
               type: "boolean",
@@ -2149,7 +2352,7 @@ var src_default = {
           required: ["action"],
           additionalProperties: false
         },
-        execute: (input) => runTool("android_inspect", input)
+        execute: (input, context) => runTool("android_inspect", input, context)
       });
     });
   }

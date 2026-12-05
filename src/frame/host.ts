@@ -1,14 +1,30 @@
 import { connectHost, type HostReadyContext } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import { findDeviceMatch } from '../shared/devices.ts';
 import type { SimulatorState } from '../shared/types.ts';
 
 export type GuestHostClient = ReturnType<typeof connectHost>;
+
+export type FrameActionState = SimulatorState & {
+  readonly detail?: string;
+  readonly connectedAddress?: string;
+  readonly connectedId?: string;
+};
+
+export type FramePostResult =
+  | { readonly ok: true; readonly state: FrameActionState }
+  | { readonly ok: false; readonly error: string };
 
 export interface FrameController {
   readonly host: GuestHostClient;
   readonly getState: () => SimulatorState | null;
   readonly getReady: () => HostReadyContext | null;
   readonly act: (path: string, body?: unknown) => Promise<SimulatorState | null>;
+  readonly post: (
+    path: string,
+    body?: unknown,
+    options?: { readonly silent?: boolean },
+  ) => Promise<FramePostResult>;
   readonly refresh: () => Promise<void>;
 }
 
@@ -24,43 +40,74 @@ export function startFrame(options: {
   let pollTimer: number | null = null;
   let stopped = false;
 
+  function alignStateToTarget(state: FrameActionState): FrameActionState {
+    const target = options.targetId?.();
+    if (!target) return state;
+    const matched = findDeviceMatch(state.devices, target);
+    const nextSelectedId = matched?.id ?? null;
+    if (state.active?.id === matched?.id && state.selectedId === nextSelectedId) {
+      return state;
+    }
+    return {
+      ...state,
+      selectedId: nextSelectedId,
+      active: matched,
+    };
+  }
+
+  async function postInternal(
+    path: string,
+    body?: unknown,
+    postOptions?: { readonly silent?: boolean },
+  ): Promise<FramePostResult> {
+    try {
+      const res = await host.serviceRequest({
+        method: 'POST',
+        path,
+        body: JSON.stringify(body ?? {}),
+      });
+      if (res.status >= 400) {
+        let msg = `Action failed (${res.status})`;
+        try {
+          const parsed = JSON.parse(res.body) as { error?: string; message?: string };
+          if (parsed.error) msg = parsed.error;
+          else if (parsed.message) msg = parsed.message;
+        } catch {
+          // ignore
+        }
+        if (!postOptions?.silent) {
+          await host.toast({ kind: 'error', message: msg });
+        }
+        return { ok: false, error: msg };
+      }
+      const rawNext = JSON.parse(res.body) as FrameActionState;
+      const next = alignStateToTarget(rawNext);
+      currentState = next;
+      options.onState(next, ctrl);
+      if (rawNext.detail && !postOptions?.silent) {
+        await host.toast({ kind: 'success', message: rawNext.detail });
+      }
+      return { ok: true, state: rawNext };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!postOptions?.silent) {
+        await host.toast({ kind: 'error', message: msg });
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
   const ctrl: FrameController = {
     host,
     getState: () => currentState,
     getReady: () => readyCtx,
+    post: postInternal,
     act: async (path: string, body?: unknown) => {
       if (busy) return currentState;
       busy = true;
       try {
-        const res = await host.serviceRequest({
-          method: 'POST',
-          path,
-          body: JSON.stringify(body ?? {}),
-        });
-        if (res.status >= 400) {
-          let msg = `Action failed (${res.status})`;
-          try {
-            const parsed = JSON.parse(res.body) as { error?: string };
-            if (parsed.error) msg = parsed.error;
-          } catch {
-            // ignore
-          }
-          await host.toast({ kind: 'error', message: msg });
-          return currentState;
-        }
-        const next = JSON.parse(res.body) as SimulatorState & { detail?: string };
-        currentState = next;
-        options.onState(next, ctrl);
-        if (next.detail) {
-          await host.toast({ kind: 'success', message: next.detail });
-        }
-        return next;
-      } catch (err) {
-        await host.toast({
-          kind: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        });
-        return currentState;
+        const result = await postInternal(path, body);
+        return result.ok ? result.state : currentState;
       } finally {
         busy = false;
       }
@@ -83,7 +130,8 @@ export function startFrame(options: {
         path: q ? `/state?${q}` : '/state',
       });
       if (res.status === 200) {
-        currentState = JSON.parse(res.body) as SimulatorState;
+        const raw = JSON.parse(res.body) as FrameActionState;
+        currentState = alignStateToTarget(raw);
         options.onState(currentState, ctrl);
       }
     } catch {

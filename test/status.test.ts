@@ -231,4 +231,133 @@ describe('Work Status view (guestStatusViewSchema compliance)', () => {
       true,
     );
   });
+
+  test('allows Disconnect on offline and unauthorized TCP devices while withholding on offline USB devices', () => {
+    const offlineTcp: AndroidDevice = {
+      id: '100.71.193.2:5555',
+      serial: '100.71.193.2:5555',
+      avdName: null,
+      label: 'redroid14 x86 64 (100.71.193.2:5555)',
+      kind: 'device',
+      state: 'offline',
+      model: 'redroid14 x86 64',
+      apiLevel: null,
+      transport: 'tcp',
+      screenWidth: null,
+      screenHeight: null,
+    };
+
+    const offlineView = buildStatusView(
+      makeState({
+        devices: [offlineTcp],
+        selectedId: offlineTcp.id,
+        active: offlineTcp,
+      }),
+    );
+    expect(guestStatusViewSchema.safeParse(JSON.parse(JSON.stringify(offlineView))).success).toBe(true);
+    const offlineRow = offlineView.rows.find((r) => r.id === 'active-device');
+    expect(offlineRow?.kind).toBe('line');
+    if (offlineRow?.kind === 'line') {
+      expect(offlineRow.dot).toBe('muted');
+      expect(offlineRow.value).toBe('offline');
+      expect(offlineRow.actions).toEqual([
+        {
+          kind: 'button',
+          id: statusActionId('shutdown', '100.71.193.2:5555'),
+          label: 'Disconnect',
+          variant: 'outline',
+        },
+      ]);
+      const actionId = offlineRow.actions?.[0]?.id;
+      expect(actionId).toMatch(GUEST_STATUS_CONTROL_ID);
+      expect(resolveStatusAction(actionId!, [offlineTcp])).toEqual({
+        kind: 'shutdown',
+        serial: '100.71.193.2:5555',
+      });
+    }
+
+    const unauthorizedTcp: AndroidDevice = {
+      ...offlineTcp,
+      state: 'unauthorized',
+    };
+    const unauthorizedView = buildStatusView(
+      makeState({
+        devices: [unauthorizedTcp],
+        selectedId: unauthorizedTcp.id,
+        active: unauthorizedTcp,
+      }),
+    );
+    expect(guestStatusViewSchema.safeParse(JSON.parse(JSON.stringify(unauthorizedView))).success).toBe(
+      true,
+    );
+    const unauthRow = unauthorizedView.rows.find((r) => r.id === 'active-device');
+    expect(unauthRow?.kind).toBe('line');
+    if (unauthRow?.kind === 'line') {
+      expect(unauthRow.dot).toBe('warning');
+      expect(unauthRow.value).toBe('unauthorized');
+      expect(unauthRow.actions?.[0]?.label).toBe('Disconnect');
+    }
+
+    const offlineUsb: AndroidDevice = {
+      id: 'R5CR123456X',
+      serial: 'R5CR123456X',
+      avdName: null,
+      label: 'Pixel 11 Pro (R5CR123456X)',
+      kind: 'device',
+      state: 'offline',
+      model: 'Pixel 11 Pro',
+      apiLevel: null,
+      transport: 'usb',
+      screenWidth: null,
+      screenHeight: null,
+    };
+    const usbView = buildStatusView(
+      makeState({
+        devices: [offlineUsb],
+        selectedId: offlineUsb.id,
+        active: offlineUsb,
+      }),
+    );
+    expect(guestStatusViewSchema.safeParse(JSON.parse(JSON.stringify(usbView))).success).toBe(true);
+    const usbRow = usbView.rows.find((r) => r.id === 'active-device');
+    if (usbRow?.kind === 'line') {
+      expect(usbRow.actions).toBeUndefined();
+    }
+
+    const offlineEmu: AndroidDevice = {
+      id: 'emulator-5554',
+      serial: 'emulator-5554',
+      avdName: 'Pixel_10',
+      label: 'emulator-5554',
+      kind: 'emulator',
+      state: 'offline',
+      model: 'Pixel 10',
+      apiLevel: null,
+      transport: 'local',
+      screenWidth: null,
+      screenHeight: null,
+    };
+    const emuView = buildStatusView(
+      makeState({
+        devices: [offlineEmu],
+        selectedId: offlineEmu.id,
+        active: offlineEmu,
+      }),
+    );
+    expect(guestStatusViewSchema.safeParse(JSON.parse(JSON.stringify(emuView))).success).toBe(true);
+    const emuRow = emuView.rows.find((r) => r.id === 'active-device');
+    expect(emuRow?.kind).toBe('line');
+    if (emuRow?.kind === 'line') {
+      expect(emuRow.dot).toBe('muted');
+      expect(emuRow.actions).toEqual([
+        {
+          kind: 'button',
+          id: statusActionId('shutdown', 'emulator-5554'),
+          label: 'Power off',
+          variant: 'outline',
+          confirm: 'Power off?',
+        },
+      ]);
+    }
+  });
 });

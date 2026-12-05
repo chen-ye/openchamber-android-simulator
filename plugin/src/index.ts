@@ -1,5 +1,6 @@
 import { executeAgentTool } from '../../src/core/controller.ts';
 import { readServiceDiscovery } from '../../src/service/state-file.ts';
+import { normalizeTcpAddress } from '../../src/shared/devices.ts';
 import type { AgentToolResponse } from '../../src/shared/protocol.ts';
 
 interface ToolResult {
@@ -37,10 +38,40 @@ function exemptLocalhostFromProxy(): void {
   }
 }
 
+const localSessionSelections = new Map<string, string>();
+
+function clearLocalSessionSelectionsForSerial(
+  serial: string,
+  avdName: string | null,
+  deviceId: string | null,
+): void {
+  const norm = normalizeTcpAddress(serial);
+  const avdId = avdName ? `avd:${avdName}` : null;
+  for (const [sid, bound] of localSessionSelections) {
+    if (
+      bound === serial ||
+      (deviceId && bound === deviceId) ||
+      (avdId && bound === avdId) ||
+      (norm && normalizeTcpAddress(bound) === norm)
+    ) {
+      localSessionSelections.delete(sid);
+    }
+  }
+}
+
 async function runTool(
   tool: 'android_device' | 'android_input' | 'android_inspect',
   input: Record<string, unknown>,
+  context: { readonly sessionID: string; readonly signal?: AbortSignal },
 ): Promise<ToolResult> {
+  const sessionId = typeof context?.sessionID === 'string' && context.sessionID.trim()
+    ? context.sessionID.trim()
+    : 'default';
+
+  if (context?.signal?.aborted) {
+    return { content: JSON.stringify({ ok: false, error: 'Aborted' }) };
+  }
+
   const discovery = readServiceDiscovery();
   if (discovery) {
     const action = String(input.action ?? '');
@@ -50,6 +81,8 @@ async function runTool(
         : 30_000;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const onExternalAbort = () => ctrl.abort();
+    context?.signal?.addEventListener('abort', onExternalAbort, { once: true });
     try {
       const res = await fetch(`http://127.0.0.1:${discovery.port}/agent/tool`, {
         method: 'POST',
@@ -57,7 +90,7 @@ async function runTool(
           'content-type': 'application/json',
           authorization: `Bearer ${discovery.token}`,
         },
-        body: JSON.stringify({ tool, input }),
+        body: JSON.stringify({ tool, input, sessionId }),
         signal: ctrl.signal,
       });
       if (res.ok) {
@@ -71,15 +104,44 @@ async function runTool(
         const errText = await res.text().catch(() => '');
         return { content: JSON.stringify({ ok: false, error: errText || `HTTP ${res.status}` }) };
       }
-    } catch {
+    } catch (err) {
+      if (context?.signal?.aborted) {
+        return { content: JSON.stringify({ ok: false, error: 'Aborted' }) };
+      }
+      if (ctrl.signal.aborted) {
+        return {
+          content: JSON.stringify({
+            ok: false,
+            error: `Android Simulator service request timed out after ${timeoutMs}ms`,
+          }),
+        };
+      }
       // Service is not currently running or unreachable; fall back to direct local execution.
+      void err;
     } finally {
       clearTimeout(timer);
+      context?.signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
+  if (context?.signal?.aborted) {
+    return { content: JSON.stringify({ ok: false, error: 'Aborted' }) };
+  }
+
   try {
-    const data = await executeAgentTool(tool, input);
+    const data = await executeAgentTool(tool, input, {
+      preferredSerial: localSessionSelections.get(sessionId) ?? null,
+      onSelectDevice: (id) => {
+        localSessionSelections.set(sessionId, id);
+      },
+      onAfterShutdown: (serial, matchedDevice) => {
+        clearLocalSessionSelectionsForSerial(
+          serial,
+          matchedDevice?.avdName ?? null,
+          matchedDevice?.id ?? null,
+        );
+      },
+    });
     return { content: JSON.stringify(data) };
   } catch (err) {
     return {
@@ -126,7 +188,8 @@ export default {
             },
             serial: {
               type: 'string',
-              description: 'Target ADB serial (e.g. "emulator-5554") or AVD id ("avd:name").',
+              description:
+                'Target ADB serial (e.g. "emulator-5554" or "100.71.193.2:5555") or AVD id ("avd:name"). Required when multiple devices are booted unless this session bound one via action="select" or "boot".',
             },
             address: {
               type: 'string',
@@ -181,13 +244,14 @@ export default {
             },
             attemptFix: {
               type: 'boolean',
-              description: 'For diagnose: restart adb server and clear stale uiautomator dumps.',
+              description:
+                'For diagnose: ensure the adb server is running (`adb start-server`) and clear stale uiautomator dumps on the target device.',
             },
           },
           required: ['action'],
           additionalProperties: false,
         },
-        execute: (input) => runTool('android_device', input),
+        execute: (input, context) => runTool('android_device', input, context),
       });
 
       tools.add({
@@ -217,7 +281,8 @@ export default {
             },
             serial: {
               type: 'string',
-              description: 'Target ADB serial (optional when a single device is booted/selected).',
+              description:
+                'Target ADB serial (optional when only one device is booted or this session is bound via select/boot).',
             },
             node: {
               type: ['number', 'string'],
@@ -299,13 +364,13 @@ export default {
           required: ['action'],
           additionalProperties: false,
         },
-        execute: (input) => runTool('android_input', input),
+        execute: (input, context) => runTool('android_input', input, context),
       });
 
       tools.add({
         name: 'android_inspect',
         description:
-          'Inspect a booted Android device: dump structured uiautomator UI hierarchy (flat or nested tree with #N indices, center coords, hidden/offScreen flags, and optional #N annotated PNG under /tmp/opencode/), capture a PNG screenshot saved under /tmp/opencode/ (returning { serial, path, width, height, currentFocus }), or read logcat.',
+          'Inspect a booted Android device: dump structured uiautomator UI hierarchy (flat or nested tree with #N indices, center coords, hidden/offScreen flags, and optional #N annotated PNG under /tmp/opencode/android-sim/<serial>/), capture a PNG screenshot saved under /tmp/opencode/android-sim/<serial>/ (returning { serial, path, width, height, currentFocus }), or read logcat.',
         options: { codemode: false },
         input: {
           type: 'object',
@@ -317,12 +382,13 @@ export default {
             },
             serial: {
               type: 'string',
-              description: 'Target ADB serial (optional when one device is booted/selected).',
+              description:
+                'Target ADB serial (optional when only one device is booted or this session is bound via select/boot).',
             },
             filename: {
               type: 'string',
               description:
-                'For action="screenshot": optional output file name under /tmp/opencode/ (e.g. "screen_light.png"). Defaults to android-sim-<serial>-<timestamp>.png.',
+                'For action="screenshot": optional output file name under /tmp/opencode/android-sim/<serial>/ (e.g. "screen_light.png"). Defaults to screenshot-<timestamp>-<pid>-<seq>.png.',
             },
             annotate: {
               type: 'boolean',
@@ -356,7 +422,7 @@ export default {
           required: ['action'],
           additionalProperties: false,
         },
-        execute: (input) => runTool('android_inspect', input),
+        execute: (input, context) => runTool('android_inspect', input, context),
       });
     });
   },

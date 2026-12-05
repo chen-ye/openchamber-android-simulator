@@ -37,29 +37,50 @@
         flex-wrap: wrap;
       }
       .oc-slot-device {
-        min-width: 180px;
-        max-width: 280px;
-        flex: 1 1 180px;
+        min-width: min(210px, 100%);
+        max-width: 360px;
+        flex: 1 1 240px;
+      }
+      .oc-slot-device .oc-sdk-select,
+      .oc-slot-device .oc-sdk-trigger {
+        width: 100%;
+      }
+      .oc-slot-device .oc-sdk-trigger {
+        align-self: stretch;
       }
       .oc-slot-group {
         display: flex;
         align-items: center;
         gap: 4px;
+        flex-wrap: wrap;
+        min-width: 0;
+        max-width: 100%;
       }
       .oc-slot-badge {
         margin-left: auto;
       }
       .oc-extras-row {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         gap: 6px;
         flex-wrap: wrap;
         padding-top: 6px;
         border-top: 1px solid var(--oc-border, rgba(128, 128, 128, 0.2));
       }
+      .oc-extra-pair {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        flex: 1 1 260px;
+        min-width: 0;
+      }
       .oc-extra-field {
-        flex: 1 1 220px;
-        min-width: 180px;
+        flex: 1 1 0%;
+        min-width: 0;
+      }
+      .oc-extra-btn {
+        flex: 0 0 auto;
+        margin-top: 2px;
       }
       .oc-tiles {
         flex: 1 1 auto;

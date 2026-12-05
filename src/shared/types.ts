@@ -46,6 +46,7 @@ export interface SimulatorState {
   readonly agentActive: boolean;
   readonly toolsAvailable: ToolAvailability;
   readonly lastAction: { readonly message: string; readonly at: number } | null;
+  readonly disconnectedTcpTargets?: readonly string[];
 }
 
 export interface BlobRef {

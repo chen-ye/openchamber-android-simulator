@@ -25,7 +25,9 @@ const ctrl = startFrame({
     if (!toolbar) {
       toolbar = createToolbar(root, ctrl, {
         showFrameToggle: false,
+        inlineDevicePicker: true,
         onExtrasToggle: () => syncDockHeight(ctrl),
+        onDrawerToggle: () => syncDockHeight(ctrl),
       });
       new ResizeObserver(() => syncDockHeight(ctrl)).observe(root);
     }

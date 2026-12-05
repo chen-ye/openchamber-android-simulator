@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, openSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { findDeviceMatch } from '../shared/devices.ts';
 import type {
   AndroidDevice,
   AppearanceMode,
@@ -186,10 +187,21 @@ export async function queryApiLevel(
   return /^\d+$/.test(val) ? val : null;
 }
 
+const pendingBoots = new Map<string, Promise<AndroidDevice>>();
+
+export async function ensureAdbServerRunning(
+  bins: BinaryPaths = resolveBinaries(),
+): Promise<boolean> {
+  if (!bins.adb) return false;
+  const res = await execText(bins.adb, ['start-server'], { timeoutMs: 6000 });
+  return res.code === 0;
+}
+
 export async function discoverDevices(
   bootingAvds: ReadonlySet<string> = new Set(),
   bins: BinaryPaths = resolveBinaries(),
 ): Promise<AndroidDevice[]> {
+  const activeBootingAvds = new Set<string>([...bootingAvds, ...pendingBoots.keys()]);
   const [avds, adbRes] = await Promise.all([
     listAvds(bins),
     bins.adb ? execText(bins.adb, ['devices', '-l'], { timeoutMs: 4000 }) : Promise.resolve(null),
@@ -261,7 +273,7 @@ export async function discoverDevices(
       avdName: avd.avdName,
       label: avd.avdName,
       kind: 'avd',
-      state: bootingAvds.has(avd.avdName) ? 'booting' : 'off',
+      state: activeBootingAvds.has(avd.avdName) ? 'booting' : 'off',
       model: avd.model,
       apiLevel: avd.apiLevel,
       transport: 'avd',
@@ -289,7 +301,7 @@ export async function discoverDevices(
   return devices;
 }
 
-export async function bootAvd(
+async function bootAvdInternal(
   avdName: string,
   options: { headless?: boolean; cold?: boolean; waitMs?: number } = {},
   bins: BinaryPaths = resolveBinaries(),
@@ -329,6 +341,22 @@ export async function bootAvd(
     await new Promise((r) => setTimeout(r, 1200));
   }
   throw new Error(`Timed out waiting for AVD "${avdName}" to finish booting.`);
+}
+
+export function bootAvd(
+  avdName: string,
+  options: { headless?: boolean; cold?: boolean; waitMs?: number } = {},
+  bins: BinaryPaths = resolveBinaries(),
+): Promise<AndroidDevice> {
+  const existing = pendingBoots.get(avdName);
+  if (existing) return existing;
+  const promise = bootAvdInternal(avdName, options, bins).finally(() => {
+    if (pendingBoots.get(avdName) === promise) {
+      pendingBoots.delete(avdName);
+    }
+  });
+  pendingBoots.set(avdName, promise);
+  return promise;
 }
 
 export async function shutdownDevice(
@@ -468,6 +496,23 @@ export async function installApk(
   return combined;
 }
 
+export function validateAdbConnectOutput(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+  target: string,
+): string {
+  const out = `${stdout}\n${stderr}`.trim();
+  const hasConnectedLine = /^(?:already\s+)?connected to\s+/im.test(out);
+  const hasErrorLine = /^(?:adb:\s*)?(?:failed|unable|cannot|bad port|missing port|empty address|invalid|error[:\s])/im.test(
+    out,
+  );
+  if (exitCode !== 0 || hasErrorLine || !hasConnectedLine) {
+    throw new Error(out || `adb connect ${target} failed.`);
+  }
+  return out;
+}
+
 export async function connectTcpDevice(
   address: string,
   bins: BinaryPaths = resolveBinaries(),
@@ -476,11 +521,7 @@ export async function connectTcpDevice(
   const target = address.trim();
   if (!target) throw new Error('"address" (host:port) is required.');
   const res = await execText(bins.adb, ['connect', target], { timeoutMs: 10_000 });
-  const out = `${res.stdout}\n${res.stderr}`.trim();
-  if (res.code !== 0 || /failed|unable|refused/i.test(out)) {
-    throw new Error(out || `adb connect ${target} failed.`);
-  }
-  return out;
+  return validateAdbConnectOutput(res.stdout, res.stderr, res.code, target);
 }
 
 export async function launchApp(
@@ -720,7 +761,7 @@ export async function adbLogcat(
 }
 
 export async function diagnoseEnvironment(
-  options: { serial?: string; attemptFix?: boolean } = {},
+  options: { serial?: string; attemptFix?: boolean; bootingAvds?: ReadonlySet<string> } = {},
   bins: BinaryPaths = resolveBinaries(),
 ): Promise<Record<string, unknown>> {
   const actionsTaken: string[] = [];
@@ -752,10 +793,8 @@ export async function diagnoseEnvironment(
     bins.ffmpeg ? execText(bins.ffmpeg, ['-version'], { timeoutMs: 3000 }) : Promise.resolve(null),
   ]);
 
-  const devices = await discoverDevices(new Set(), bins);
-  const target = options.serial
-    ? devices.find((d) => d.serial === options.serial || d.id === options.serial)
-    : devices.find((d) => d.state === 'booted');
+  const devices = await discoverDevices(options.bootingAvds ?? new Set(), bins);
+  const target = options.serial ? findDeviceMatch(devices, options.serial) : null;
 
   let deviceProbe: Record<string, unknown> | null = null;
   if (target?.serial && target.state === 'booted') {
