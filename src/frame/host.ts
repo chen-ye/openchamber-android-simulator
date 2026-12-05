@@ -160,7 +160,7 @@ export function startFrame(options: {
     }
   });
 
-  window.addEventListener('unload', () => {
+  window.addEventListener('pagehide', () => {
     stopped = true;
     if (pollTimer !== null) window.clearTimeout(pollTimer);
   });
