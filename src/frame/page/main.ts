@@ -1,7 +1,13 @@
 import type { SurfaceInputEvent } from '@openchamber/sdk';
 import { GUEST_UI_LOOK_CSS, mountEmpty } from '@openchamber/sdk/ui';
-import { blobUrl } from '../../shared/protocol.ts';
-import { BLOB_CHUNK, type AndroidDevice, type BlobRef, type PageFrame, type SimulatorState } from '../../shared/types.ts';
+import type {
+  AndroidDevice,
+  PageFrame,
+  PageVideoResponse,
+  SimulatorState,
+  StreamCodec,
+  StreamStatus,
+} from '../../shared/types.ts';
 import { startFrame, type FrameController } from '../host.ts';
 import { createToolbar, type ToolbarHandle } from '../toolbar.ts';
 
@@ -19,31 +25,20 @@ const tilesEl = document.createElement('div');
 tilesEl.className = 'oc-tiles';
 root.append(barEl, tilesEl);
 
-function base64ToUint8Array(b64: string): Uint8Array {
+const nativeFromBase64 = (
+  Uint8Array as unknown as { fromBase64?: (b64: string) => Uint8Array<ArrayBuffer> }
+).fromBase64;
+
+function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
+  if (typeof nativeFromBase64 === 'function') {
+    return nativeFromBase64(b64);
+  }
   const bin = window.atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
     bytes[i] = bin.charCodeAt(i);
   }
   return bytes;
-}
-
-async function readBlobBytes(ctrl: FrameController, ref: BlobRef): Promise<Uint8Array> {
-  const offsets: number[] = [];
-  for (let off = 0; off < ref.length; off += BLOB_CHUNK) {
-    offsets.push(off);
-  }
-  const chunks = await Promise.all(
-    offsets.map(async (off) => {
-      const res = await ctrl.host.serviceRequest({
-        method: 'GET',
-        path: blobUrl(ref, off),
-      });
-      if (res.status !== 200) throw new Error(`Blob read failed (${res.status})`);
-      return res.body;
-    }),
-  );
-  return base64ToUint8Array(chunks.join(''));
 }
 
 interface TileHandle {
@@ -68,12 +63,36 @@ function createTile(params: {
   let deviceId = params.initialDeviceId;
   let latestState: SimulatorState | null = null;
   let disposed = false;
+  let pumpEpoch = 0;
   let seq = 0;
+  let videoSeq = 0;
   let frameWidth = 0;
   let frameHeight = 0;
+  let lastCssWidth = '';
+  let lastCssHeight = '';
+  let lastFramed: boolean | null = null;
+  let lastBooted = false;
+  let lastStreamCodec: StreamCodec | null = null;
+  let lastStreamMode: StreamStatus['mode'] | null = null;
   let queue: SurfaceInputEvent[] = [];
   let flushScheduled = false;
+  let inputInFlight = false;
+  let inputEpoch = 0;
   let dragging = false;
+
+  const canUseWebCodecs = (): boolean =>
+    window.isSecureContext &&
+    typeof window.VideoDecoder === 'function' &&
+    typeof window.EncodedVideoChunk === 'function';
+
+  let useWebCodecs = canUseWebCodecs();
+  let webCodecsBroken = false;
+  let serverFallbackReason: 'codec' | 'screencap' | 'oversized-idr' | 'oversized-payload' | null =
+    null;
+  let decoder: VideoDecoder | null = null;
+  let decoderCodec = '';
+  let decoderNeedKeyframe = true;
+  let firstFrameGate: { readonly resolve: (ok: boolean) => void; readonly timer: number } | null = null;
 
   const el = document.createElement('div');
   el.className = 'oc-tile';
@@ -149,39 +168,66 @@ function createTile(params: {
     const availW = Math.max(80, rect.width - padX);
     const availH = Math.max(80, rect.height - padY);
     const scale = Math.min(availW / frameWidth, availH / frameHeight);
-    canvas.style.width = `${Math.max(1, Math.floor(frameWidth * scale))}px`;
-    canvas.style.height = `${Math.max(1, Math.floor(frameHeight * scale))}px`;
+    const nextW = `${Math.max(1, Math.floor(frameWidth * scale))}px`;
+    const nextH = `${Math.max(1, Math.floor(frameHeight * scale))}px`;
+    if (nextW !== lastCssWidth) {
+      lastCssWidth = nextW;
+      canvas.style.width = nextW;
+    }
+    if (nextH !== lastCssHeight) {
+      lastCssHeight = nextH;
+      canvas.style.height = nextH;
+    }
   }
 
-  new ResizeObserver(() => layoutCanvas()).observe(stage);
+  const resizeObserver = new ResizeObserver(() => layoutCanvas());
+  resizeObserver.observe(stage);
 
   function flushInput(): void {
     flushScheduled = false;
-    if (disposed || queue.length === 0 || frameWidth <= 0 || frameHeight <= 0) {
-      queue = [];
+    if (disposed || inputInFlight || queue.length === 0 || frameWidth <= 0 || frameHeight <= 0) {
+      if (disposed || frameWidth <= 0 || frameHeight <= 0) queue = [];
       return;
     }
+    inputInFlight = true;
+    const reqId = ++inputEpoch;
+    const targetDevice = deviceId;
     const batch = queue.slice(0, 256);
     queue = queue.slice(256);
-    void ctrl.host.serviceRequest({
-      method: 'POST',
-      path: '/page/input',
-      body: JSON.stringify({
-        serial: deviceId,
-        width: frameWidth,
-        height: frameHeight,
-        events: batch,
-      }),
-    });
-    if (queue.length > 0 && !flushScheduled) {
-      flushScheduled = true;
-      window.requestAnimationFrame(flushInput);
-    }
+    void ctrl.host
+      .serviceRequest({
+        method: 'POST',
+        path: '/page/input',
+        body: JSON.stringify({
+          serial: targetDevice,
+          width: frameWidth,
+          height: frameHeight,
+          events: batch,
+        }),
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (reqId !== inputEpoch) return;
+        inputInFlight = false;
+        if (!disposed && queue.length > 0 && !flushScheduled) {
+          flushInput();
+        }
+      });
   }
 
   function enqueueInput(ev: SurfaceInputEvent): void {
-    queue.push(ev);
-    if (!flushScheduled) {
+    const last = queue[queue.length - 1];
+    if (
+      ev.type === 'pointer' &&
+      ev.action === 'move' &&
+      last?.type === 'pointer' &&
+      last.action === 'move'
+    ) {
+      queue[queue.length - 1] = ev;
+    } else {
+      queue.push(ev);
+    }
+    if (!flushScheduled && !inputInFlight) {
       flushScheduled = true;
       window.requestAnimationFrame(flushInput);
     }
@@ -204,7 +250,6 @@ function createTile(params: {
   el.addEventListener('pointerdown', () => params.onFocus(handle));
 
   canvas.addEventListener('pointerdown', (ev) => {
-    params.onFocus(handle);
     el.focus();
     if (ev.button !== 0 || frameWidth <= 0) return;
     dragging = true;
@@ -308,9 +353,110 @@ function createTile(params: {
     }
   });
 
-  async function pump(): Promise<void> {
-    while (!disposed) {
+  function settleFirstFrameGate(ok: boolean): void {
+    if (!firstFrameGate) return;
+    const gate = firstFrameGate;
+    firstFrameGate = null;
+    window.clearTimeout(gate.timer);
+    gate.resolve(ok);
+  }
+
+  function awaitFirstOutputOrError(timeoutMs = 500): Promise<boolean> {
+    settleFirstFrameGate(false);
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (firstFrameGate?.timer === timer) {
+          firstFrameGate = null;
+          resolve(false);
+        }
+      }, timeoutMs);
+      firstFrameGate = { resolve, timer };
+    });
+  }
+
+  function closeDecoder(): void {
+    settleFirstFrameGate(false);
+    if (decoder) {
+      try {
+        if (decoder.state !== 'closed') {
+          decoder.close();
+        }
+      } catch {
+        // ignore close failure
+      }
+      decoder = null;
+    }
+    decoderCodec = '';
+    decoderNeedKeyframe = true;
+  }
+
+  async function ensureConfiguredDecoder(codec: string, myEpoch: number): Promise<boolean> {
+    if (decoder && decoder.state === 'configured' && decoderCodec === codec) {
+      return true;
+    }
+    closeDecoder();
+    if (!canUseWebCodecs()) return false;
+    try {
+      const cfg: VideoDecoderConfig = { codec, optimizeForLatency: true };
+      const support = await window.VideoDecoder.isConfigSupported(cfg);
+      if (disposed || myEpoch !== pumpEpoch || !support.supported) {
+        return false;
+      }
+      const dec = new window.VideoDecoder({
+        output: (vf) => {
+          try {
+            if (disposed || myEpoch !== pumpEpoch) return;
+            const dw = vf.displayWidth || vf.codedWidth;
+            const dh = vf.displayHeight || vf.codedHeight;
+            if (dw <= 0 || dh <= 0) return;
+            const dimsChanged = frameWidth !== dw || frameHeight !== dh;
+            if (canvas.width !== dw || canvas.height !== dh) {
+              canvas.width = dw;
+              canvas.height = dh;
+            }
+            frameWidth = dw;
+            frameHeight = dh;
+            const ctx2d = canvas.getContext('2d');
+            ctx2d?.drawImage(vf, 0, 0, dw, dh);
+            if (dimsChanged) layoutCanvas();
+            settleFirstFrameGate(true);
+          } finally {
+            vf.close();
+          }
+        },
+        error: () => {
+          settleFirstFrameGate(false);
+          if (myEpoch === pumpEpoch) {
+            webCodecsBroken = true;
+            useWebCodecs = false;
+            closeDecoder();
+          }
+        },
+      });
+      dec.configure(cfg);
+      if (disposed || myEpoch !== pumpEpoch) {
+        try {
+          if (dec.state !== 'closed') dec.close();
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+      decoder = dec;
+      decoderCodec = codec;
+      decoderNeedKeyframe = true;
+      return true;
+    } catch {
+      closeDecoder();
+      return false;
+    }
+  }
+
+  async function pump(myEpoch: number): Promise<void> {
+    while (!disposed && myEpoch === pumpEpoch) {
       if (document.visibilityState === 'hidden') {
+        videoSeq = 0;
+        decoderNeedKeyframe = true;
         await new Promise((r) => setTimeout(r, 400));
         continue;
       }
@@ -319,27 +465,107 @@ function createTile(params: {
         await new Promise((r) => setTimeout(r, 600));
         continue;
       }
+      const targetSerial = dev.serial ?? deviceId;
       try {
+        if (useWebCodecs) {
+          const wait = decoderNeedKeyframe ? 2000 : 8000;
+          const res = await ctrl.host.serviceRequest({
+            method: 'GET',
+            path: `/page/video?serial=${encodeURIComponent(targetSerial)}&after=${videoSeq}&wait=${wait}`,
+          });
+          if (disposed || myEpoch !== pumpEpoch) break;
+          if (!useWebCodecs) {
+            closeDecoder();
+            seq = 0;
+            continue;
+          }
+          if (res.status === 204) continue;
+          if (res.status !== 200) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          const payload = JSON.parse(res.body) as PageVideoResponse;
+          if (payload.mode === 'jpeg-fallback') {
+            serverFallbackReason = payload.reason ?? 'codec';
+            useWebCodecs = false;
+            closeDecoder();
+            seq = 0;
+            continue;
+          }
+          if (payload.reset || decoderCodec !== payload.codec) {
+            const ok = await ensureConfiguredDecoder(payload.codec, myEpoch);
+            if (disposed || myEpoch !== pumpEpoch) break;
+            if (!ok) {
+              webCodecsBroken = true;
+              useWebCodecs = false;
+              closeDecoder();
+              seq = 0;
+              continue;
+            }
+            decoderNeedKeyframe = true;
+          }
+          const gatePromise = decoderNeedKeyframe ? awaitFirstOutputOrError(500) : null;
+          for (const pkt of payload.packets) {
+            if (!decoder || decoder.state !== 'configured' || !useWebCodecs) break;
+            if (decoderNeedKeyframe && !pkt.keyframe) continue;
+            decoderNeedKeyframe = false;
+            try {
+              const data = decodeBase64(pkt.data);
+              decoder.decode(
+                new window.EncodedVideoChunk({
+                  type: pkt.keyframe ? 'key' : 'delta',
+                  timestamp: pkt.timestampUs,
+                  data,
+                }),
+              );
+              videoSeq = pkt.seq;
+            } catch {
+              webCodecsBroken = true;
+              useWebCodecs = false;
+              closeDecoder();
+              seq = 0;
+              break;
+            }
+          }
+          if (gatePromise) {
+            await gatePromise;
+            if (disposed || myEpoch !== pumpEpoch) break;
+            if (!useWebCodecs || !decoder || decoder.state === 'closed') {
+              webCodecsBroken = true;
+              useWebCodecs = false;
+              closeDecoder();
+              seq = 0;
+              continue;
+            }
+          }
+          continue;
+        }
+
         const res = await ctrl.host.serviceRequest({
           method: 'GET',
-          path: `/page/frame?serial=${encodeURIComponent(dev.serial ?? deviceId)}&after=${seq}&wait=8000`,
+          path: `/page/frame?serial=${encodeURIComponent(targetSerial)}&after=${seq}&wait=8000`,
         });
-        if (disposed) break;
+        if (disposed || myEpoch !== pumpEpoch) break;
         if (res.status === 204) continue;
         if (res.status !== 200) {
           await new Promise((r) => setTimeout(r, 400));
           continue;
         }
         const frame = JSON.parse(res.body) as PageFrame;
-        const bytes = await readBlobBytes(ctrl, frame.data);
-        if (disposed) break;
-        const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: frame.mime });
+        if (frame.skipped) {
+          seq = frame.seq;
+          continue;
+        }
+        const bytes = decodeBase64(frame.data);
+        if (disposed || myEpoch !== pumpEpoch) break;
+        const blob = new Blob([bytes], { type: frame.mime });
         const bitmap = await window.createImageBitmap(blob);
-        if (disposed) {
+        if (disposed || myEpoch !== pumpEpoch) {
           bitmap.close();
           break;
         }
         seq = frame.seq;
+        const dimsChanged = frameWidth !== frame.width || frameHeight !== frame.height;
         if (canvas.width !== frame.width || canvas.height !== frame.height) {
           canvas.width = frame.width;
           canvas.height = frame.height;
@@ -349,14 +575,14 @@ function createTile(params: {
         const ctx2d = canvas.getContext('2d');
         ctx2d?.drawImage(bitmap, 0, 0, frame.width, frame.height);
         bitmap.close();
-        layoutCanvas();
+        if (dimsChanged) layoutCanvas();
       } catch {
         await new Promise((r) => setTimeout(r, 450));
       }
     }
   }
 
-  void pump();
+  void pump(pumpEpoch);
 
   function renderDevicePlaceholder(dev: AndroidDevice | null): void {
     const booted = dev?.state === 'booted';
@@ -395,26 +621,86 @@ function createTile(params: {
     element: el,
     getDeviceId: () => deviceId,
     setDeviceId: (id: string) => {
+      if (id === deviceId) return;
+      pumpEpoch += 1;
       deviceId = id;
       seq = 0;
+      videoSeq = 0;
       frameWidth = 0;
       frameHeight = 0;
+      lastCssWidth = '';
+      lastCssHeight = '';
+      dragging = false;
+      queue = [];
+      flushScheduled = false;
+      inputInFlight = false;
+      inputEpoch += 1;
+      closeDecoder();
+      webCodecsBroken = false;
+      serverFallbackReason = null;
+      useWebCodecs = canUseWebCodecs();
       if (latestState) renderDevicePlaceholder(
         latestState.devices.find((d) => d.id === deviceId || d.serial === deviceId) ?? null,
       );
+      void pump(pumpEpoch);
     },
     setFocused: (focused: boolean) => {
       el.classList.toggle('is-focused', focused);
     },
     updateState: (state: SimulatorState) => {
       latestState = state;
+      const framedChanged = lastFramed !== state.framed;
+      lastFramed = state.framed;
       bezel.classList.toggle('is-framed', state.framed);
       const dev = state.devices.find((d) => d.id === deviceId || d.serial === deviceId) ?? null;
+      const bootedNow = dev?.state === 'booted';
+      const becameBooted = bootedNow && !lastBooted;
+      const nextCodec = state.streamConfig.codec;
+      const nextMode = state.stream.mode;
+      const switchedToH264 = lastStreamCodec === 'h265' && nextCodec === 'h264';
+      const recoveredFromScreencap = lastStreamMode === 'screencap' && nextMode === 'scrcpy';
+      const isKnownActiveScreencap = dev?.id === state.active?.id && nextMode === 'screencap';
+      const canRecoverServerFallback =
+        !webCodecsBroken &&
+        nextCodec === 'h264' &&
+        !isKnownActiveScreencap &&
+        (switchedToH264 ||
+          recoveredFromScreencap ||
+          serverFallbackReason === 'codec' ||
+          (serverFallbackReason === 'screencap' && nextMode === 'scrcpy'));
+      lastStreamCodec = nextCodec;
+      lastStreamMode = nextMode;
+      if (!bootedNow && lastBooted) {
+        seq = 0;
+        videoSeq = 0;
+        closeDecoder();
+        webCodecsBroken = false;
+        serverFallbackReason = null;
+        useWebCodecs = canUseWebCodecs();
+      } else if (bootedNow && !useWebCodecs && canUseWebCodecs() && canRecoverServerFallback) {
+        pumpEpoch += 1;
+        seq = 0;
+        videoSeq = 0;
+        closeDecoder();
+        serverFallbackReason = null;
+        useWebCodecs = true;
+        void pump(pumpEpoch);
+      }
+      lastBooted = bootedNow;
       renderDevicePlaceholder(dev);
-      layoutCanvas();
+      if (framedChanged || becameBooted) {
+        layoutCanvas();
+      }
     },
     dispose: () => {
       disposed = true;
+      pumpEpoch += 1;
+      dragging = false;
+      queue = [];
+      flushScheduled = false;
+      inputEpoch += 1;
+      closeDecoder();
+      resizeObserver.disconnect();
       emptyMount?.dispose();
       el.remove();
     },
@@ -436,9 +722,10 @@ function persistTiles(ctrl: FrameController): void {
 }
 
 function setFocus(tile: TileHandle, ctrl: FrameController): void {
+  if (focusedTile === tile) return;
   focusedTile = tile;
   for (const t of tiles) t.setFocused(t === tile);
-  void ctrl.refresh();
+  void ctrl.refresh(false);
 }
 
 function addTile(deviceId: string, ctrl: FrameController, state: SimulatorState | null): void {
@@ -491,7 +778,7 @@ const ctrl = startFrame({
         onPickDevice: (id) => {
           focusedTile?.setDeviceId(id);
           persistTiles(ctrl);
-          void ctrl.refresh();
+          void ctrl.refresh(false);
         },
       });
     }

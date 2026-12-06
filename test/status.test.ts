@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { GUEST_STATUS_CONTROL_ID } from '@openchamber/sdk';
 import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
 import { buildStatusView, resolveStatusAction, statusActionId } from '../src/service/status.ts';
-import type { AndroidDevice, SimulatorState } from '../src/shared/types.ts';
+import { DEFAULT_STREAM_CONFIG, type AndroidDevice, type SimulatorState } from '../src/shared/types.ts';
 
 function makeState(overrides: Partial<SimulatorState> = {}): SimulatorState {
   return {
@@ -18,6 +18,7 @@ function makeState(overrides: Partial<SimulatorState> = {}): SimulatorState {
       error: null,
     },
     quality: 'balanced',
+    streamConfig: DEFAULT_STREAM_CONFIG,
     framed: true,
     appearance: 'light',
     rotation: 0,

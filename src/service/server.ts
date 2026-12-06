@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
 import http from 'node:http';
 import {
+  GUEST_REQUEST_RESPONSE_MAX,
   readSurfaceControlNotice,
   readSurfaceInputBatch,
   readSurfaceResizeRequest,
@@ -42,14 +44,18 @@ import {
 } from '../shared/devices.ts';
 import { type AgentToolRequest } from '../shared/protocol.ts';
 import {
-  BLOB_CHUNK,
+  DEFAULT_STREAM_CONFIG,
+  matchingQualityPreset,
+  parseStreamConfigPatch,
+  qualityStreamConfig,
   type AndroidDevice,
   type AppearanceMode,
-  type BlobRef,
   type PageFrame,
+  type PageVideoResponse,
   type QualityPreset,
   type RotationDegrees,
   type SimulatorState,
+  type StreamConfig,
 } from '../shared/types.ts';
 import {
   DeviceInputState,
@@ -61,6 +67,7 @@ import {
   KEYCODE_POWER,
   KEYCODE_VOLUME_DOWN,
   KEYCODE_VOLUME_UP,
+  rescaleEventsIfSameOrientation,
 } from './input.ts';
 import {
   AMOTION_ACTION_DOWN,
@@ -99,7 +106,10 @@ export interface SimulatorServiceOptions {
 
 export interface SimulatorServiceInstance {
   readonly server: http.Server;
-  readonly refreshDevices: (syncMetadata?: boolean) => Promise<AndroidDevice[]>;
+  readonly refreshDevices: (
+    syncMetadata?: boolean,
+    options?: { readonly force?: boolean },
+  ) => Promise<AndroidDevice[]>;
   readonly buildStateSnapshot: (targetId?: string | null) => SimulatorState;
   readonly stop: () => Promise<void>;
 }
@@ -130,10 +140,19 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
   const sessionSelections = new Map<string, string>();
   const appearanceBySerial = new Map<string, AppearanceMode>();
   const rotationBySerial = new Map<string, RotationDegrees>();
+  const appearanceSyncedAt = new Map<string, number>();
+  const rotationSyncedAt = new Map<string, number>();
+  const METADATA_SYNC_TTL_MS = 10_000;
+
+  let activeRefresh: {
+    promise: Promise<AndroidDevice[]>;
+    syncMetadata: boolean;
+    force: boolean;
+  } | null = null;
 
   let devicesCache: AndroidDevice[] = [];
   let selectedId: string | null = null;
-  let quality: QualityPreset = 'balanced';
+  let streamConfig: StreamConfig = { ...DEFAULT_STREAM_CONFIG };
   let framed = true;
   let surfaceController: SurfaceController = 'none';
   let agentActiveUntil = 0;
@@ -145,19 +164,64 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
   let lastPlaceholderKey = '';
   let lastPlaceholderSeq = 0;
 
-  // 8-entry LRU blob map for chunked /page/frame delivery under 256 KB serviceRequest limit
-  const blobs = new Map<string, string>();
-  const BLOBS_MAX = 8;
+  const MAX_PAGE_FRAME_RAW_BYTES = Math.floor((GUEST_REQUEST_RESPONSE_MAX - 512) * 0.75);
 
-  function putBlob(id: string, base64: string): BlobRef {
-    blobs.delete(id);
-    blobs.set(id, base64);
-    while (blobs.size > BLOBS_MAX) {
-      const oldest = blobs.keys().next().value;
-      if (!oldest) break;
-      blobs.delete(oldest);
-    }
-    return { id, length: base64.length };
+  function transcodePngToJpeg(pngBytes: Buffer, ffmpegBin: string | null): Promise<Buffer | null> {
+    if (!ffmpegBin) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const proc = spawn(
+        ffmpegBin,
+        [
+          '-v',
+          'error',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'png',
+          '-i',
+          'pipe:0',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '6',
+          'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let done = false;
+      const finish = (res: Buffer | null) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(null);
+      }, 3000);
+      proc.stdout.on('data', (c: Buffer) => {
+        total += c.length;
+        if (total <= GUEST_REQUEST_RESPONSE_MAX) chunks.push(c);
+      });
+      proc.on('error', () => finish(null));
+      proc.on('close', (code) => {
+        if (code === 0 && chunks.length > 0 && total <= GUEST_REQUEST_RESPONSE_MAX) {
+          finish(Buffer.concat(chunks, total));
+        } else {
+          finish(null);
+        }
+      });
+      proc.stdin.on('error', () => finish(null));
+      proc.stdin.end(pngBytes);
+    });
   }
 
   function pageInputOf(serial: string): DeviceInputState {
@@ -227,6 +291,8 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
   function clearDeviceMetadata(serial: string): void {
     appearanceBySerial.delete(serial);
     rotationBySerial.delete(serial);
+    appearanceSyncedAt.delete(serial);
+    rotationSyncedAt.delete(serial);
   }
 
   function pickActiveDevice(devices: readonly AndroidDevice[]): AndroidDevice | null {
@@ -259,43 +325,103 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
     await host.setInstructions(null, text).catch(() => undefined);
   }
 
-  async function refreshDevices(syncMetadata = false): Promise<AndroidDevice[]> {
-    const next = await deps.discoverDevices(bootingAvds);
-    devicesCache = next;
-    pickActiveDevice(next);
-    const bootedDevices = next.filter((d): d is AndroidDevice & { serial: string } =>
-      Boolean(d.state === 'booted' && d.serial),
-    );
-    if (syncMetadata && bootedDevices.length > 0) {
-      await Promise.all(
-        bootedDevices.map(async (dev) => {
-          const [app, rot] = await Promise.all([
-            deps.getAppearance(dev.serial),
-            deps.getRotation(dev.serial),
-          ]);
-          if (app !== null) appearanceBySerial.set(dev.serial, app);
-          else appearanceBySerial.delete(dev.serial);
-          rotationBySerial.set(dev.serial, rot);
-        }),
-      );
+  async function refreshDevices(
+    syncMetadata = false,
+    refreshOptions?: { readonly force?: boolean },
+  ): Promise<AndroidDevice[]> {
+    const force = Boolean(refreshOptions?.force);
+    if (!force && activeRefresh) {
+      if (syncMetadata) activeRefresh.syncMetadata = true;
+      return activeRefresh.promise;
     }
-    const bootedIds = new Set(bootedDevices.map((d) => d.serial));
-    for (const d of next) {
-      if (d.state === 'booted' && d.serial) {
-        streams.get(d.serial)?.setTitle(d.label);
+    if (force) {
+      while (activeRefresh) {
+        try {
+          await activeRefresh.promise;
+        } catch {
+          // ignore prior refresh error before forced re-query
+        }
       }
     }
-    for (const existing of [...pageInputStates.keys()]) {
-      if (!bootedIds.has(existing)) pageInputStates.delete(existing);
-    }
-    for (const existing of [...appearanceBySerial.keys()]) {
-      if (!bootedIds.has(existing)) appearanceBySerial.delete(existing);
-    }
-    for (const existing of [...rotationBySerial.keys()]) {
-      if (!bootedIds.has(existing)) rotationBySerial.delete(existing);
-    }
-    void updateAgentInstructions(next);
-    return next;
+
+    const job: {
+      promise: Promise<AndroidDevice[]>;
+      syncMetadata: boolean;
+      force: boolean;
+    } = {
+      promise: Promise.resolve([]),
+      syncMetadata,
+      force,
+    };
+    activeRefresh = job;
+
+    const run = (async (): Promise<AndroidDevice[]> => {
+      try {
+        const next = await deps.discoverDevices(bootingAvds);
+        devicesCache = next;
+        pickActiveDevice(next);
+        const bootedDevices = next.filter((d): d is AndroidDevice & { serial: string } =>
+          Boolean(d.state === 'booted' && d.serial),
+        );
+        if (job.syncMetadata && bootedDevices.length > 0) {
+          const now = Date.now();
+          await Promise.all(
+            bootedDevices.map(async (dev) => {
+              const appSynced = appearanceSyncedAt.get(dev.serial);
+              const rotSynced = rotationSyncedAt.get(dev.serial);
+              const needApp =
+                job.force || appSynced === undefined || now - appSynced >= METADATA_SYNC_TTL_MS;
+              const needRot =
+                job.force || rotSynced === undefined || now - rotSynced >= METADATA_SYNC_TTL_MS;
+              if (!needApp && !needRot) return;
+              const [app, rot] = await Promise.all([
+                needApp ? deps.getAppearance(dev.serial) : Promise.resolve(undefined),
+                needRot ? deps.getRotation(dev.serial) : Promise.resolve(undefined),
+              ]);
+              if (needApp) {
+                if (app !== null && app !== undefined) appearanceBySerial.set(dev.serial, app);
+                else appearanceBySerial.delete(dev.serial);
+                appearanceSyncedAt.set(dev.serial, Date.now());
+              }
+              if (needRot && rot !== undefined) {
+                rotationBySerial.set(dev.serial, rot);
+                rotationSyncedAt.set(dev.serial, Date.now());
+              }
+            }),
+          );
+        }
+        const bootedIds = new Set(bootedDevices.map((d) => d.serial));
+        for (const d of next) {
+          if (d.state === 'booted' && d.serial) {
+            streams.get(d.serial)?.setTitle(d.label);
+          }
+        }
+        for (const existing of [...pageInputStates.keys()]) {
+          if (!bootedIds.has(existing)) pageInputStates.delete(existing);
+        }
+        for (const existing of [...appearanceBySerial.keys()]) {
+          if (!bootedIds.has(existing)) appearanceBySerial.delete(existing);
+        }
+        for (const existing of [...rotationBySerial.keys()]) {
+          if (!bootedIds.has(existing)) rotationBySerial.delete(existing);
+        }
+        for (const existing of [...appearanceSyncedAt.keys()]) {
+          if (!bootedIds.has(existing)) appearanceSyncedAt.delete(existing);
+        }
+        for (const existing of [...rotationSyncedAt.keys()]) {
+          if (!bootedIds.has(existing)) rotationSyncedAt.delete(existing);
+        }
+        void updateAgentInstructions(next);
+        return next;
+      } finally {
+        if (activeRefresh === job) {
+          activeRefresh = null;
+        }
+      }
+    })();
+
+    job.promise = run;
+    return run;
   }
 
   function buildStateSnapshot(targetId?: string | null): SimulatorState {
@@ -318,7 +444,8 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
         fps: 0,
         error: null,
       },
-      quality,
+      quality: matchingQualityPreset(streamConfig),
+      streamConfig,
       framed,
       appearance: activeSerial ? (appearanceBySerial.get(activeSerial) ?? null) : null,
       rotation: activeSerial ? (rotationBySerial.get(activeSerial) ?? 0) : 0,
@@ -481,8 +608,9 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       return;
     }
 
-    const stream = streams.getOrCreate(active.serial, quality, active.label);
-    await stream.ensureStarted(quality);
+    const stream = streams.getOrCreate(active.serial, streamConfig, active.label);
+    await stream.ensureStarted(streamConfig);
+    stream.ensureJpegConsumer();
     const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
     if (!frame || frame.bytes.length > SURFACE_FRAME_MAX_BYTES) {
       res.writeHead(204).end();
@@ -520,25 +648,53 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
     }
 
     const stream = streams.get(active.serial);
-    const current = stream?.current();
-    if (!stream || !current || current.placeholder) {
+    if (!stream) {
+      json(res, 409, { error: 'No simulator picture yet' });
+      return;
+    }
+    if (!stream.status().running) {
+      await stream.ensureStarted(streamConfig);
+    }
+    const current = stream.current();
+    if (current?.placeholder) {
+      json(res, 409, { error: 'No simulator picture yet' });
+      return;
+    }
+    const targetDims = stream.dimensions();
+    if (!targetDims || targetDims.width <= 0 || targetDims.height <= 0) {
       json(res, 409, { error: 'No simulator picture yet' });
       return;
     }
 
     const clientSeqHeader = req.headers[SURFACE_FRAME_SEQ_HEADER];
     const clientSeq = typeof clientSeqHeader === 'string' ? Number.parseInt(clientSeqHeader, 10) : 0;
-    if (clientSeq > 0 && current.seq > 0 && Math.abs(current.seq - clientSeq) > 120) {
+    if (clientSeq > 0 && current && current.seq > 0 && Math.abs(current.seq - clientSeq) > 120) {
       json(res, 409, { error: 'Stale frame' });
       return;
     }
 
+    const srcDims =
+      (clientSeq > 0 ? stream.dimensionsForSeq(clientSeq) : null) ??
+      (current && !current.placeholder ? { width: current.width, height: current.height } : null) ??
+      targetDims;
+    const rescaled = rescaleEventsIfSameOrientation(
+      batch.events,
+      srcDims.width,
+      srcDims.height,
+      targetDims.width,
+      targetDims.height,
+    );
+    if (!rescaled.ok) {
+      json(res, 409, { error: 'Stale frame orientation' });
+      return;
+    }
+
     await dispatchSurfaceEvents({
-      events: batch.events,
+      events: rescaled.events,
       session: stream.getScrcpySession(),
       serial: active.serial,
-      screenWidth: current.width,
-      screenHeight: current.height,
+      screenWidth: targetDims.width,
+      screenHeight: targetDims.height,
       state: surfaceInputState,
     });
 
@@ -564,25 +720,117 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
 
     const abortCtrl = new AbortController();
     res.on('close', () => abortCtrl.abort());
-    const stream = streams.getOrCreate(target.serial, quality, target.label);
-    await stream.ensureStarted(quality);
+    const stream = streams.getOrCreate(target.serial, streamConfig, target.label);
+    await stream.ensureStarted(streamConfig);
+    stream.ensureJpegConsumer();
     const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
     if (!frame) {
       res.writeHead(204).end();
       return;
     }
 
-    const base64 = frame.bytes.toString('base64');
-    const data = putBlob(`page-${target.serial}-${frame.seq}`, base64);
+    let outBytes = frame.bytes;
+    let outMime = frame.mime;
+    if (outBytes.length > MAX_PAGE_FRAME_RAW_BYTES) {
+      if (outMime === 'image/png') {
+        const jpeg = await transcodePngToJpeg(outBytes, deps.resolveBinaries().ffmpeg);
+        if (jpeg && jpeg.length <= MAX_PAGE_FRAME_RAW_BYTES) {
+          outBytes = jpeg;
+          outMime = 'image/jpeg';
+        }
+      }
+      if (outBytes.length > MAX_PAGE_FRAME_RAW_BYTES) {
+        const skipped: PageFrame = { seq: frame.seq, skipped: true };
+        json(res, 200, skipped);
+        return;
+      }
+    }
+
+    const base64 = outBytes.toString('base64');
     const payload: PageFrame = {
       seq: frame.seq,
-      mime: frame.mime,
+      mime: outMime,
       width: frame.width,
       height: frame.height,
       rotation: rotationBySerial.get(target.serial) ?? 0,
-      data,
+      data: base64,
     };
-    json(res, 200, payload);
+    const serialized = JSON.stringify(payload);
+    if (Buffer.byteLength(serialized, 'utf8') > GUEST_REQUEST_RESPONSE_MAX) {
+      const skipped: PageFrame = { seq: frame.seq, skipped: true };
+      json(res, 200, skipped);
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    res.end(serialized);
+  }
+
+  async function handlePageVideo(res: http.ServerResponse, url: URL): Promise<void> {
+    const serialParam = url.searchParams.get('serial') ?? '';
+    const after = Number.parseInt(url.searchParams.get('after') ?? '0', 10) || 0;
+    const reqWait = Number.parseInt(url.searchParams.get('wait') ?? '0', 10) || 0;
+    const waitMs = Math.max(0, Math.min(10_000, reqWait));
+
+    if (devicesCache.length === 0) {
+      await refreshDevices(false);
+    }
+    const target = devicesCache.find(
+      (d) => d.id === serialParam || d.serial === serialParam,
+    );
+    if (!target || target.state !== 'booted' || !target.serial) {
+      res.writeHead(204).end();
+      return;
+    }
+
+    const abortCtrl = new AbortController();
+    res.on('close', () => abortCtrl.abort());
+    const stream = streams.getOrCreate(target.serial, streamConfig, target.label);
+    await stream.ensureStarted(streamConfig);
+    const result = await stream.waitForVideo(after, waitMs, abortCtrl.signal);
+    if (!result) {
+      res.writeHead(204).end();
+      return;
+    }
+    if (result.kind === 'jpeg-fallback') {
+      const fallbackPayload: PageVideoResponse = {
+        mode: 'jpeg-fallback',
+        reason: result.reason,
+      };
+      json(res, 200, fallbackPayload);
+      return;
+    }
+
+    const payload: PageVideoResponse = {
+      mode: 'h264',
+      reset: result.reset,
+      codec: result.codec,
+      width: result.width,
+      height: result.height,
+      rotation: rotationBySerial.get(target.serial) ?? 0,
+      packets: result.packets.map((p) => ({
+        seq: p.seq,
+        keyframe: p.keyframe,
+        timestampUs: p.timestampUs,
+        data: p.raw.toString('base64'),
+      })),
+    };
+    const serialized = JSON.stringify(payload);
+    if (Buffer.byteLength(serialized, 'utf8') > GUEST_REQUEST_RESPONSE_MAX) {
+      const fallbackPayload: PageVideoResponse = {
+        mode: 'jpeg-fallback',
+        reason: 'oversized-payload',
+      };
+      json(res, 200, fallbackPayload);
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    res.end(serialized);
   }
 
   async function handlePageInput(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -606,23 +854,37 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       return;
     }
     const stream = streams.get(dev.serial);
-    const current = stream?.current();
-    if (!stream || !current) {
+    if (!stream) {
       json(res, 409, { error: 'No stream frame' });
       return;
     }
-    const w = typeof parsed.width === 'number' && parsed.width > 0 ? parsed.width : current.width;
-    const h = typeof parsed.height === 'number' && parsed.height > 0 ? parsed.height : current.height;
-    if (w !== current.width || h !== current.height) {
+    if (!stream.status().running) {
+      await stream.ensureStarted(streamConfig);
+    }
+    const targetDims = stream.dimensions();
+    if (!targetDims || targetDims.width <= 0 || targetDims.height <= 0) {
+      json(res, 409, { error: 'No stream frame' });
+      return;
+    }
+    const srcW = typeof parsed.width === 'number' && parsed.width > 0 ? parsed.width : targetDims.width;
+    const srcH = typeof parsed.height === 'number' && parsed.height > 0 ? parsed.height : targetDims.height;
+    const rescaled = rescaleEventsIfSameOrientation(
+      batch.events,
+      srcW,
+      srcH,
+      targetDims.width,
+      targetDims.height,
+    );
+    if (!rescaled.ok) {
       json(res, 409, { error: 'Stale frame dimensions' });
       return;
     }
     await dispatchSurfaceEvents({
-      events: batch.events,
+      events: rescaled.events,
       session: stream.getScrcpySession(),
       serial: dev.serial,
-      screenWidth: current.width,
-      screenHeight: current.height,
+      screenWidth: targetDims.width,
+      screenHeight: targetDims.height,
       state: pageInputOf(dev.serial),
     });
     res.writeHead(204).end();
@@ -656,11 +918,12 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       surfaceController = notice.controller;
       if (notice.controller !== 'user') {
         const active = pickActiveDevice(devicesCache);
-        const cur = active?.serial ? streams.get(active.serial)?.current() : null;
+        const activeStream = active?.serial ? streams.get(active.serial) : null;
+        const dims = activeStream?.dimensions() ?? null;
         surfaceInputState.resetTouch(
-          active?.serial ? streams.get(active.serial)?.getScrcpySession() ?? null : null,
-          cur?.width ?? 0,
-          cur?.height ?? 0,
+          activeStream?.getScrcpySession() ?? null,
+          dims?.width ?? 0,
+          dims?.height ?? 0,
         );
       }
       res.writeHead(204).end();
@@ -699,20 +962,12 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       await handlePageFrame(res, url);
       return;
     }
-    if (method === 'POST' && pathname === '/page/input') {
-      await handlePageInput(req, res);
+    if (method === 'GET' && pathname === '/page/video') {
+      await handlePageVideo(res, url);
       return;
     }
-    if (method === 'GET' && pathname === '/blob') {
-      const id = url.searchParams.get('id') ?? '';
-      const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10) || 0;
-      const blob = blobs.get(id);
-      if (!blob || offset < 0 || offset >= blob.length) {
-        json(res, 404, { error: 'gone' });
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
-      res.end(blob.slice(offset, offset + BLOB_CHUNK));
+    if (method === 'POST' && pathname === '/page/input') {
+      await handlePageInput(req, res);
       return;
     }
 
@@ -749,6 +1004,9 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
           if (app !== null) appearanceBySerial.set(match.serial, app);
           else appearanceBySerial.delete(match.serial);
           rotationBySerial.set(match.serial, rot);
+          const now = Date.now();
+          appearanceSyncedAt.set(match.serial, now);
+          rotationSyncedAt.set(match.serial, now);
         }
       }
       json(res, 200, buildStateSnapshot());
@@ -773,12 +1031,16 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       try {
         const msg = await connectTcpDeduped(normalized);
         disconnectedTcpTargets.delete(normalized);
-        await refreshDevices(true);
+        await refreshDevices(true, { force: true });
         const matched =
           findDeviceMatch(devicesCache, normalized) ?? findDeviceMatch(devicesCache, rawAddress);
         if (matched && body.select !== false) {
           selectedId = matched.id;
-          if (matched.state === 'booted' && matched.serial) {
+          if (
+            matched.state === 'booted' &&
+            matched.serial &&
+            (!appearanceSyncedAt.has(matched.serial) || !rotationSyncedAt.has(matched.serial))
+          ) {
             const [app, rot] = await Promise.all([
               deps.getAppearance(matched.serial),
               deps.getRotation(matched.serial),
@@ -786,6 +1048,9 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
             if (app !== null) appearanceBySerial.set(matched.serial, app);
             else appearanceBySerial.delete(matched.serial);
             rotationBySerial.set(matched.serial, rot);
+            const now = Date.now();
+            appearanceSyncedAt.set(matched.serial, now);
+            rotationSyncedAt.set(matched.serial, now);
           }
         }
         noteAction(msg);
@@ -830,7 +1095,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
         const booted = await deps.bootAvd(avdName, { headless: true });
         if (body.select !== false) selectedId = booted.id;
         noteAction(`Booted ${booted.label}`);
-        await refreshDevices(true);
+        await refreshDevices(true, { force: true });
         wakePlaceholderWaiters();
         json(res, 200, buildStateSnapshot());
       } finally {
@@ -860,7 +1125,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       clearSessionSelectionsForSerial(serial);
       clearDeviceMetadata(serial);
       noteAction(msg);
-      await refreshDevices(false);
+      await refreshDevices(false, { force: true });
       wakePlaceholderWaiters();
       json(res, 200, buildStateSnapshot());
       return;
@@ -917,6 +1182,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
       }
       const nextRotation = await withDeviceLock(serial, () => deps.setRotation(serial, body.rotation));
       rotationBySerial.set(serial, nextRotation);
+      rotationSyncedAt.set(serial, Date.now());
       noteAction(`Rotated to ${nextRotation}°`);
       json(res, 200, buildStateSnapshot(body.id));
       return;
@@ -946,6 +1212,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
         return deps.setAppearance(serial, nextMode);
       });
       appearanceBySerial.set(serial, appliedAppearance);
+      appearanceSyncedAt.set(serial, Date.now());
       noteAction(`Appearance: ${appliedAppearance}`);
       json(res, 200, buildStateSnapshot(body.id));
       return;
@@ -958,15 +1225,36 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
         return;
       }
       if (body.value === 'full' || body.value === 'balanced' || body.value === 'fast') {
-        quality = body.value;
-        const active = pickActiveDevice(devicesCache);
-        if (active?.serial) {
-          const s = streams.get(active.serial);
-          if (s) await s.ensureStarted(quality);
-        }
-        noteAction(`Stream quality: ${quality}`);
+        streamConfig = qualityStreamConfig(body.value);
+        await streams.applyConfig(streamConfig);
+        noteAction(`Stream quality: ${body.value}`);
       }
-      json(res, 200, buildStateSnapshot());
+      json(res, 200, buildStateSnapshot(url.searchParams.get('id')));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/stream-config') {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: 'Invalid JSON body', message: 'Invalid JSON body' });
+        return;
+      }
+      const patch = parseStreamConfigPatch(body);
+      if (!patch) {
+        const msg =
+          'Invalid stream config patch: provide at least one valid field (maxSize, maxFps, bitRate, codec, jpegQ).';
+        json(res, 400, { error: msg, message: msg });
+        return;
+      }
+      streamConfig = { ...streamConfig, ...patch };
+      await streams.applyConfig(streamConfig);
+      const preset = matchingQualityPreset(streamConfig);
+      noteAction(
+        preset === 'custom'
+          ? `Stream config: ${streamConfig.maxSize === 0 ? 'Native' : `${streamConfig.maxSize}p`} ${streamConfig.maxFps}fps ${streamConfig.codec.toUpperCase()}`
+          : `Stream quality: ${preset}`,
+      );
+      json(res, 200, buildStateSnapshot(url.searchParams.get('id')));
       return;
     }
 
@@ -977,7 +1265,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
         return;
       }
       framed = body.on !== false;
-      json(res, 200, buildStateSnapshot());
+      json(res, 200, buildStateSnapshot(url.searchParams.get('id')));
       return;
     }
 
@@ -1067,7 +1355,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
         clearDeviceMetadata(serial);
         wakePlaceholderWaiters();
       }
-      await refreshDevices(true);
+      await refreshDevices(true, { force: true });
       json(res, 200, buildStatusView(buildStateSnapshot()));
       return;
     }
@@ -1104,22 +1392,21 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
             if (norm) disconnectedTcpTargets.delete(norm);
           }
           listRefreshed = true;
-          await refreshDevices(true);
+          await refreshDevices(true, { force: true });
         },
         onScrcpyTap: async (serial, x, y, holdMs = 45) => {
           const stream = streams.get(serial);
           const session = stream?.getScrcpySession();
-          const cur = stream?.current();
-          if (!session || !cur || cur.width <= 0 || cur.height <= 0) return false;
+          const dims = stream?.dimensions() ?? null;
+          if (!session || !dims || dims.width <= 0 || dims.height <= 0) return false;
           const dev = devicesCache.find((d) => d.serial === serial);
-          const sx =
-            dev?.screenWidth && dev.screenWidth > 0
-              ? Math.round((x / dev.screenWidth) * cur.width)
-              : x;
-          const sy =
-            dev?.screenHeight && dev.screenHeight > 0
-              ? Math.round((y / dev.screenHeight) * cur.height)
-              : y;
+          let devW = dev?.screenWidth ?? 0;
+          let devH = dev?.screenHeight ?? 0;
+          if (devW > 0 && devH > 0 && (dims.width > dims.height) !== (devW > devH)) {
+            [devW, devH] = [devH, devW];
+          }
+          const sx = devW > 0 ? Math.round((x / devW) * dims.width) : x;
+          const sy = devH > 0 ? Math.round((y / devH) * dims.height) : y;
           const pointerId = nextAgentPointerId;
           nextAgentPointerId = nextAgentPointerId >= 9n ? 2n : nextAgentPointerId + 1n;
           const ok1 = session.sendControl(
@@ -1128,8 +1415,8 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
               pointerId,
               x: sx,
               y: sy,
-              screenWidth: cur.width,
-              screenHeight: cur.height,
+              screenWidth: dims.width,
+              screenHeight: dims.height,
             }),
           );
           await new Promise((r) => setTimeout(r, Math.max(40, holdMs)));
@@ -1139,8 +1426,8 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
               pointerId,
               x: sx,
               y: sy,
-              screenWidth: cur.width,
-              screenHeight: cur.height,
+              screenWidth: dims.width,
+              screenHeight: dims.height,
             }),
           );
           return ok1 && ok2;
@@ -1166,6 +1453,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
           (record.rotation === 0 || record.rotation === 90 || record.rotation === 180 || record.rotation === 270)
         ) {
           rotationBySerial.set(record.serial, record.rotation);
+          rotationSyncedAt.set(record.serial, Date.now());
         } else if (
           reqBody.tool === 'android_device' &&
           reqBody.input?.action === 'appearance' &&
@@ -1173,6 +1461,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
           (record.appearance === 'light' || record.appearance === 'dark')
         ) {
           appearanceBySerial.set(record.serial, record.appearance);
+          appearanceSyncedAt.set(record.serial, Date.now());
         } else if (
           reqBody.tool === 'android_device' &&
           reqBody.input?.action === 'shutdown' &&
@@ -1186,7 +1475,7 @@ export function createSimulatorService(options: SimulatorServiceOptions): Simula
           clearDeviceMetadata(serial);
           wakePlaceholderWaiters();
           if (!listRefreshed) {
-            await refreshDevices(true);
+            await refreshDevices(true, { force: true });
           }
         }
       }

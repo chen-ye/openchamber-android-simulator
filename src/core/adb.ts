@@ -82,14 +82,37 @@ function readAvdMetadata(avdName: string): Omit<AvdInfo, 'avdName'> {
   }
 }
 
+const AVD_CACHE_TTL_MS = 15_000;
+let avdCache: { key: string; expiresAt: number; value: AvdInfo[] } | null = null;
+
+interface CachedDeviceInfo {
+  bootCompleted: boolean;
+  apiLevel: string | null;
+  avdName: string | null;
+  screenWidth: number | null;
+  screenHeight: number | null;
+}
+
+const deviceInfoCache = new Map<string, CachedDeviceInfo>();
+
+export function clearAdbDiscoveryCaches(): void {
+  avdCache = null;
+  deviceInfoCache.clear();
+}
+
 export async function listAvds(bins: BinaryPaths = resolveBinaries()): Promise<AvdInfo[]> {
   if (!bins.emulator) return [];
+  const cacheKey = `${bins.emulator}|${process.env.ANDROID_AVD_HOME ?? ''}`;
+  const now = Date.now();
+  if (avdCache && avdCache.key === cacheKey && now < avdCache.expiresAt) {
+    return avdCache.value;
+  }
   const res = await execText(bins.emulator, ['-list-avds'], {
     timeoutMs: 5000,
     env: androidToolEnv(bins.sdkRoot),
   });
   if (res.code !== 0) return [];
-  return res.stdout
+  const list = res.stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('INFO') && !line.startsWith('WARNING'))
@@ -97,6 +120,8 @@ export async function listAvds(bins: BinaryPaths = resolveBinaries()): Promise<A
       avdName,
       ...readAvdMetadata(avdName),
     }));
+  avdCache = { key: cacheKey, expiresAt: now + AVD_CACHE_TTL_MS, value: list };
+  return list;
 }
 
 interface RawAdbRow {
@@ -213,6 +238,14 @@ export async function discoverDevices(
   const runningAvdNames = new Set<string>();
   const devices: AndroidDevice[] = [];
   const rawRows = adbRes && adbRes.code === 0 ? parseAdbDevicesOutput(adbRes.stdout) : [];
+  const activeReadySerials = new Set(
+    rawRows.filter((r) => r.rawState === 'device').map((r) => r.serial),
+  );
+  for (const cachedSerial of [...deviceInfoCache.keys()]) {
+    if (!activeReadySerials.has(cachedSerial)) {
+      deviceInfoCache.delete(cachedSerial);
+    }
+  }
 
   await Promise.all(
     rawRows.map(async (row) => {
@@ -228,17 +261,35 @@ export async function discoverDevices(
       } else if (row.rawState === 'offline') {
         state = 'offline';
       } else if (row.rawState === 'device') {
+        const cached = deviceInfoCache.get(row.serial);
         const [booted, size, sdk, emuAvd] = await Promise.all([
-          queryDeviceBooted(row.serial, bins),
-          queryScreenSize(row.serial, bins),
-          queryApiLevel(row.serial, bins),
-          isEmulator ? queryEmulatorAvdName(row.serial, bins) : Promise.resolve(null),
+          cached?.bootCompleted ? Promise.resolve(true) : queryDeviceBooted(row.serial, bins),
+          cached && cached.screenWidth !== null && cached.screenHeight !== null
+            ? Promise.resolve({ width: cached.screenWidth, height: cached.screenHeight })
+            : queryScreenSize(row.serial, bins),
+          cached && cached.apiLevel !== null
+            ? Promise.resolve(cached.apiLevel)
+            : queryApiLevel(row.serial, bins),
+          isEmulator
+            ? cached && cached.avdName !== null
+              ? Promise.resolve(cached.avdName)
+              : queryEmulatorAvdName(row.serial, bins)
+            : Promise.resolve(null),
         ]);
         state = booted ? 'booted' : 'booting';
         avdName = emuAvd;
         apiLevel = sdk;
         screenWidth = size?.width ?? null;
         screenHeight = size?.height ?? null;
+        if (booted) {
+          deviceInfoCache.set(row.serial, {
+            bootCompleted: true,
+            apiLevel,
+            avdName,
+            screenWidth,
+            screenHeight,
+          });
+        }
       }
 
       if (avdName) runningAvdNames.add(avdName);
@@ -363,6 +414,7 @@ export async function shutdownDevice(
   serial: string,
   bins: BinaryPaths = resolveBinaries(),
 ): Promise<string> {
+  deviceInfoCache.delete(serial);
   if (!bins.adb) throw new Error('adb binary not found.');
   if (serial.startsWith('emulator-')) {
     const res = await execText(bins.adb, ['-s', serial, 'emu', 'kill'], { timeoutMs: 8000 });
@@ -459,6 +511,7 @@ export async function setRotation(
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || 'Failed to rotate device.');
   }
+  deviceInfoCache.delete(serial);
   return next;
 }
 

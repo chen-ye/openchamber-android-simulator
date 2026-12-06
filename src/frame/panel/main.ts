@@ -28,6 +28,7 @@ const ctrl = startFrame({
         inlineDevicePicker: true,
         onExtrasToggle: () => syncDockHeight(ctrl),
         onDrawerToggle: () => syncDockHeight(ctrl),
+        onStreamDrawerToggle: () => syncDockHeight(ctrl),
       });
       new ResizeObserver(() => syncDockHeight(ctrl)).observe(root);
     }

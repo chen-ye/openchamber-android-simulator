@@ -7,7 +7,12 @@ import plugin from '../plugin/src/index.ts';
 import { createSimulatorService, type SimulatorServiceInstance } from '../src/service/server.ts';
 import { writeServiceDiscovery } from '../src/service/state-file.ts';
 import { statusActionId } from '../src/service/status.ts';
-import type { AndroidDevice, SimulatorState } from '../src/shared/types.ts';
+import {
+  DEFAULT_STREAM_CONFIG,
+  qualityStreamConfig,
+  type AndroidDevice,
+  type SimulatorState,
+} from '../src/shared/types.ts';
 
 const TOKEN = 'test-service-token';
 
@@ -746,6 +751,140 @@ describe('Simulator HTTP service TCP connect & offline disconnect', () => {
     expect(events).toContain('booting:true');
   });
 
+  test('singleflight coalesces concurrent refreshDevices while force:true waits and re-queries after mutations', async () => {
+    let devices: AndroidDevice[] = [makeDevice({ id: 'emulator-5554', serial: 'emulator-5554' })];
+    let discoverCount = 0;
+    let releaseFirst!: () => void;
+    let firstGate: Promise<void> | null = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    const service = createSimulatorService({
+      token: TOKEN,
+      deps: {
+        resolveBinaries: () => ({
+          sdkRoot: null,
+          adb: '/usr/bin/adb',
+          emulator: '/usr/bin/emulator',
+          scrcpyServer: null,
+          ffmpeg: null,
+        }),
+        discoverDevices: async () => {
+          discoverCount += 1;
+          if (discoverCount === 1 && firstGate) {
+            await firstGate;
+          }
+          return devices;
+        },
+        getAppearance: async () => 'light',
+        getRotation: async () => 0,
+        shutdownDevice: async (serial) => {
+          devices = devices.filter((d) => d.serial !== serial);
+          return `Shut down ${serial}`;
+        },
+      },
+    });
+    cleanups.push(async () => {
+      releaseFirst();
+      await service.stop();
+    });
+    const { req } = await startTestService(service);
+
+    // Concurrent non-forced refreshes share a single discoverDevices() execution
+    const rA = req('GET', '/state?refresh=1');
+    const rB = req('GET', '/state?refresh=1');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(discoverCount).toBe(1);
+
+    // Triggering POST /shutdown while initial discoverDevices is in-flight must wait and run a fresh post-mutation pass
+    const shutPromise = req('POST', '/shutdown', { id: 'emulator-5554' });
+    await new Promise((r) => setTimeout(r, 20));
+    releaseFirst();
+    firstGate = null;
+
+    await Promise.all([rA, rB, shutPromise]);
+    expect(discoverCount).toBe(2);
+    const finalState = await req('GET', '/state');
+    expect((finalState.json as unknown as SimulatorState).devices).toEqual([]);
+  });
+
+  test('GET /page/video returns 204 when unbooted and POST /surface/control handles missing frame safely', async () => {
+    const emu = makeDevice({ id: 'emulator-5554', serial: 'emulator-5554' });
+    const service = createSimulatorService({
+      token: TOKEN,
+      deps: {
+        resolveBinaries: () => ({
+          sdkRoot: null,
+          adb: '/usr/bin/adb',
+          emulator: null,
+          scrcpyServer: null,
+          ffmpeg: null,
+        }),
+        discoverDevices: async () => [emu],
+        getAppearance: async () => 'light',
+        getRotation: async () => 0,
+      },
+    });
+    cleanups.push(() => service.stop());
+    const { req, url } = await startTestService(service);
+
+    await req('GET', '/state?refresh=1');
+    const missingVideo = await fetch(`${url}/page/video?serial=missing&after=0&wait=0`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(missingVideo.status).toBe(204);
+
+    const ctrlRes = await fetch(`${url}/surface/control`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ controller: 'none' }),
+    });
+    expect(ctrlRes.status).toBe(204);
+  });
+
+  test('POST /rotate does not suppress subsequent uncached appearance sync during refreshDevices(true)', async () => {
+    const emu = makeDevice({ id: 'emulator-5554', serial: 'emulator-5554' });
+    let appearanceCalls = 0;
+
+    const service = createSimulatorService({
+      token: TOKEN,
+      deps: {
+        resolveBinaries: () => ({
+          sdkRoot: null,
+          adb: '/usr/bin/adb',
+          emulator: null,
+          scrcpyServer: null,
+          ffmpeg: null,
+        }),
+        discoverDevices: async () => [emu],
+        getAppearance: async () => {
+          appearanceCalls += 1;
+          return 'dark';
+        },
+        getRotation: async () => 0,
+        setRotation: async (_serial, deg) => deg ?? 90,
+      },
+    });
+    cleanups.push(() => service.stop());
+    const { req } = await startTestService(service);
+
+    // Populate devicesCache without syncing appearance/rotation metadata
+    await service.refreshDevices(false);
+    expect(appearanceCalls).toBe(0);
+
+    // Rotating updates rotationSyncedAt only; subsequent refreshDevices(true) must still fetch appearance
+    await req('POST', '/rotate', { id: 'emulator-5554', rotation: 90 });
+    expect(appearanceCalls).toBe(0);
+
+    const stateRes = await req('GET', '/state?refresh=1');
+    expect(appearanceCalls).toBe(1);
+    expect((stateRes.json as unknown as SimulatorState).appearance).toBe('dark');
+    expect((stateRes.json as unknown as SimulatorState).rotation).toBe(90);
+  });
+
   test('plugin forwards sessionID, honors AbortSignal without local fallback, and isolates sessions', async () => {
     const prevTmp = process.env.TMPDIR;
     const tempDir = mkdtempSync(path.join(os.tmpdir(), 'android-sim-plugin-test-'));
@@ -845,5 +984,101 @@ describe('Simulator HTTP service TCP connect & offline disconnect', () => {
     midAbort.abort();
     const midRes = await midPromise;
     expect(JSON.parse(String(midRes.content))).toEqual({ ok: false, error: 'Aborted' });
+  });
+
+  test('POST /stream-config validates patches, updates streamConfig + quality, and keeps POST /quality working', async () => {
+    const emu = makeDevice({ id: 'emulator-5554', serial: 'emulator-5554' });
+    const service = createSimulatorService({
+      token: TOKEN,
+      deps: {
+        resolveBinaries: () => ({
+          sdkRoot: null,
+          adb: '/usr/bin/adb',
+          emulator: null,
+          scrcpyServer: null,
+          ffmpeg: null,
+        }),
+        discoverDevices: async () => [emu],
+        getAppearance: async () => 'light',
+        getRotation: async () => 0,
+      },
+    });
+    cleanups.push(() => service.stop());
+    const { req } = await startTestService(service);
+
+    const initial = await req('GET', '/state?refresh=1');
+    expect(initial.status).toBe(200);
+    const initialState = initial.json as unknown as SimulatorState;
+    expect(initialState.quality).toBe('balanced');
+    expect(initialState.streamConfig).toEqual(DEFAULT_STREAM_CONFIG);
+
+    // Strict 400 validation on empty, unknown, out-of-range, and unsupported codec patches
+    expect((await req('POST', '/stream-config', {})).status).toBe(400);
+    expect((await req('POST', '/stream-config', { foo: 1 })).status).toBe(400);
+    expect((await req('POST', '/stream-config', { codec: 'av1' })).status).toBe(400);
+    expect((await req('POST', '/stream-config', { maxFps: 0 })).status).toBe(400);
+    expect((await req('POST', '/stream-config', { jpegQ: 99 })).status).toBe(400);
+
+    // Partial custom patch switches quality to 'custom' and merges into streamConfig
+    const customRes = await req('POST', '/stream-config', { maxFps: 60, codec: 'h265' });
+    expect(customRes.status).toBe(200);
+    const customState = customRes.json as unknown as SimulatorState;
+    expect(customState.quality).toBe('custom');
+    expect(customState.streamConfig).toEqual({
+      ...DEFAULT_STREAM_CONFIG,
+      maxFps: 60,
+      codec: 'h265',
+    });
+
+    // Patching back to exact preset values restores matching quality preset
+    const restoredRes = await req('POST', '/stream-config', qualityStreamConfig('fast'));
+    expect(restoredRes.status).toBe(200);
+    const restoredState = restoredRes.json as unknown as SimulatorState;
+    expect(restoredState.quality).toBe('fast');
+    expect(restoredState.streamConfig).toEqual(qualityStreamConfig('fast'));
+
+    // POST /quality continues to update both quality and streamConfig
+    const fullRes = await req('POST', '/quality', { value: 'full' });
+    expect(fullRes.status).toBe(200);
+    const fullState = fullRes.json as unknown as SimulatorState;
+    expect(fullState.quality).toBe('full');
+    expect(fullState.streamConfig).toEqual(qualityStreamConfig('full'));
+  });
+
+  test('POST /stream-config?id=<target> returns focused device appearance and rotation', async () => {
+    const emu = makeDevice({ id: 'emulator-5554', serial: 'emulator-5554' });
+    const tcp = makeDevice({
+      id: '100.80.85.15:5555',
+      serial: '100.80.85.15:5555',
+      avdName: null,
+      label: 'Pixel 11 Pro (100.80.85.15:5555)',
+      kind: 'device',
+      transport: 'tcp',
+    });
+    const service = createSimulatorService({
+      token: TOKEN,
+      deps: {
+        resolveBinaries: () => ({
+          sdkRoot: null,
+          adb: '/usr/bin/adb',
+          emulator: null,
+          scrcpyServer: null,
+          ffmpeg: null,
+        }),
+        discoverDevices: async () => [emu, tcp],
+        getAppearance: async (s) => (s === '100.80.85.15:5555' ? 'dark' : 'light'),
+        getRotation: async (s) => (s === '100.80.85.15:5555' ? 90 : 0),
+      },
+    });
+    cleanups.push(() => service.stop());
+    const { req } = await startTestService(service);
+
+    await req('GET', '/state?refresh=1');
+    const res = await req('POST', '/stream-config?id=100.80.85.15%3A5555', { maxFps: 60 });
+    expect(res.status).toBe(200);
+    const state = res.json as unknown as SimulatorState;
+    expect(state.active?.id).toBe('100.80.85.15:5555');
+    expect(state.appearance).toBe('dark');
+    expect(state.rotation).toBe(90);
   });
 });

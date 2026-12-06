@@ -137,13 +137,31 @@ function resolveScrcpyServer() {
   }
   return null;
 }
+var cachedBinaries = null;
 function resolveBinaries() {
+  const key = [
+    process.env.PATH ?? "",
+    process.env.ANDROID_HOME ?? "",
+    process.env.ANDROID_SDK_ROOT ?? "",
+    process.env.SCRCPY_SERVER_PATH ?? ""
+  ].join("|");
+  const now = Date.now();
+  if (cachedBinaries && cachedBinaries.key === key && now < cachedBinaries.expiresAt) {
+    return cachedBinaries.value;
+  }
   const sdkRoot = resolveSdkRoot();
   const adb = existingFile(sdkRoot ? path.join(sdkRoot, "platform-tools", "adb") : null) ?? findInPath("adb");
   const emulator = existingFile(sdkRoot ? path.join(sdkRoot, "emulator", "emulator") : null) ?? findInPath("emulator");
   const ffmpeg = findInPath("ffmpeg");
   const scrcpyServer = resolveScrcpyServer();
-  return { adb, emulator, ffmpeg, scrcpyServer, sdkRoot };
+  const value = { adb, emulator, ffmpeg, scrcpyServer, sdkRoot };
+  const allFound = Boolean(adb && emulator && ffmpeg && scrcpyServer);
+  cachedBinaries = {
+    key,
+    expiresAt: now + (allFound ? 30000 : 3000),
+    value
+  };
+  return value;
 }
 function androidToolEnv(sdkRoot) {
   const env = { ...process.env };
@@ -253,19 +271,29 @@ function readAvdMetadata(avdName) {
     return { model: null, apiLevel: null, screenWidth: null, screenHeight: null };
   }
 }
+var AVD_CACHE_TTL_MS = 15000;
+var avdCache = null;
+var deviceInfoCache = new Map;
 async function listAvds(bins = resolveBinaries()) {
   if (!bins.emulator)
     return [];
+  const cacheKey = `${bins.emulator}|${process.env.ANDROID_AVD_HOME ?? ""}`;
+  const now = Date.now();
+  if (avdCache && avdCache.key === cacheKey && now < avdCache.expiresAt) {
+    return avdCache.value;
+  }
   const res = await execText(bins.emulator, ["-list-avds"], {
     timeoutMs: 5000,
     env: androidToolEnv(bins.sdkRoot)
   });
   if (res.code !== 0)
     return [];
-  return res.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0 && !line.startsWith("INFO") && !line.startsWith("WARNING")).map((avdName) => ({
+  const list = res.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0 && !line.startsWith("INFO") && !line.startsWith("WARNING")).map((avdName) => ({
     avdName,
     ...readAvdMetadata(avdName)
   }));
+  avdCache = { key: cacheKey, expiresAt: now + AVD_CACHE_TTL_MS, value: list };
+  return list;
 }
 function parseAdbDevicesOutput(stdout) {
   const rows = [];
@@ -349,6 +377,12 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
   const runningAvdNames = new Set;
   const devices = [];
   const rawRows = adbRes && adbRes.code === 0 ? parseAdbDevicesOutput(adbRes.stdout) : [];
+  const activeReadySerials = new Set(rawRows.filter((r) => r.rawState === "device").map((r) => r.serial));
+  for (const cachedSerial of [...deviceInfoCache.keys()]) {
+    if (!activeReadySerials.has(cachedSerial)) {
+      deviceInfoCache.delete(cachedSerial);
+    }
+  }
   await Promise.all(rawRows.map(async (row) => {
     const isEmulator = row.serial.startsWith("emulator-");
     let avdName = null;
@@ -361,17 +395,27 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
     } else if (row.rawState === "offline") {
       state = "offline";
     } else if (row.rawState === "device") {
+      const cached = deviceInfoCache.get(row.serial);
       const [booted, size, sdk, emuAvd] = await Promise.all([
-        queryDeviceBooted(row.serial, bins),
-        queryScreenSize(row.serial, bins),
-        queryApiLevel(row.serial, bins),
-        isEmulator ? queryEmulatorAvdName(row.serial, bins) : Promise.resolve(null)
+        cached?.bootCompleted ? Promise.resolve(true) : queryDeviceBooted(row.serial, bins),
+        cached && cached.screenWidth !== null && cached.screenHeight !== null ? Promise.resolve({ width: cached.screenWidth, height: cached.screenHeight }) : queryScreenSize(row.serial, bins),
+        cached && cached.apiLevel !== null ? Promise.resolve(cached.apiLevel) : queryApiLevel(row.serial, bins),
+        isEmulator ? cached && cached.avdName !== null ? Promise.resolve(cached.avdName) : queryEmulatorAvdName(row.serial, bins) : Promise.resolve(null)
       ]);
       state = booted ? "booted" : "booting";
       avdName = emuAvd;
       apiLevel = sdk;
       screenWidth = size?.width ?? null;
       screenHeight = size?.height ?? null;
+      if (booted) {
+        deviceInfoCache.set(row.serial, {
+          bootCompleted: true,
+          apiLevel,
+          avdName,
+          screenWidth,
+          screenHeight
+        });
+      }
     }
     if (avdName)
       runningAvdNames.add(avdName);
@@ -471,6 +515,7 @@ function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
   return promise;
 }
 async function shutdownDevice(serial, bins = resolveBinaries()) {
+  deviceInfoCache.delete(serial);
   if (!bins.adb)
     throw new Error("adb binary not found.");
   if (serial.startsWith("emulator-")) {
@@ -525,6 +570,7 @@ async function setRotation(serial, degrees, bins = resolveBinaries()) {
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || "Failed to rotate device.");
   }
+  deviceInfoCache.delete(serial);
   return next;
 }
 async function installApk(serial, apkPathOrPaths, optionsOrBins = {}, maybeBins) {

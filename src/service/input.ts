@@ -132,6 +132,29 @@ export class DeviceInputState {
   }
 }
 
+export function rescaleEventsIfSameOrientation(
+  events: readonly SurfaceInputEvent[],
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): { readonly ok: true; readonly events: readonly SurfaceInputEvent[] } | { readonly ok: false } {
+  if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return { ok: false };
+  if (srcW === dstW && srcH === dstH) return { ok: true, events };
+  if ((srcW > srcH) !== (dstW > dstH)) return { ok: false };
+  const mapped = events.map((ev) => {
+    if (ev.type === 'pointer' || ev.type === 'wheel') {
+      return {
+        ...ev,
+        x: Math.max(0, Math.min(dstW - 1, Math.round((ev.x / srcW) * dstW))),
+        y: Math.max(0, Math.min(dstH - 1, Math.round((ev.y / srcH) * dstH))),
+      };
+    }
+    return ev;
+  });
+  return { ok: true, events: mapped };
+}
+
 export async function dispatchSurfaceEvents(params: {
   events: readonly SurfaceInputEvent[];
   session: ScrcpySession | null;

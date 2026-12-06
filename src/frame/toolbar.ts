@@ -8,12 +8,49 @@ import {
   parseSavedTcpTargets,
   removeSavedTcpTarget,
 } from '../shared/devices.ts';
-import type { AndroidDevice, QualityPreset, SimulatorState } from '../shared/types.ts';
+import {
+  DEFAULT_STREAM_CONFIG,
+  STREAM_BITRATE_OPTIONS,
+  STREAM_CODEC_OPTIONS,
+  STREAM_FPS_OPTIONS,
+  STREAM_JPEG_Q_OPTIONS,
+  STREAM_MAX_SIZE_OPTIONS,
+  matchingQualityPreset,
+  streamConfigEqual,
+  type AndroidDevice,
+  type SimulatorState,
+  type StreamConfig,
+  type StreamOption,
+} from '../shared/types.ts';
 import type { FrameController } from './host.ts';
+import {
+  STREAM_PRESETS,
+  createStreamConfigDispatcher,
+  formatStreamTooltip,
+  formatStreamTriggerLabel,
+  resolveStoredStreamConfig,
+} from './stream-controller.ts';
+import { ensureStreamUiStyles } from './stream-style.ts';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CHEVRON_PATH = 'M12 13.172l4.95-4.95 1.414 1.414L12 16 5.636 9.636 7.05 8.222z';
 const CHECK_PATH = 'M10 15.172l9.192-9.193 1.415 1.414L10 18l-6.364-6.364 1.414-1.414z';
+const SLIDERS_PATH =
+  'M3 5h5V3.5h3V5h10v2H11v1.5H8V7H3V5zm0 6h11V9.5h3V11h4v2h-4v1.5h-3V13H3v-2zm0 6h3v-1.5h3V17h12v2H9v1.5H6V19H3v-2z';
+const CLOSE_PATH =
+  'M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z';
+
+function streamConfigToStorage(cfg: StreamConfig) {
+  return {
+    maxSize: cfg.maxSize,
+    maxFps: cfg.maxFps,
+    bitRate: cfg.bitRate,
+    codec: cfg.codec,
+    jpegQ: cfg.jpegQ,
+  };
+}
+
+let nextStreamDomId = 0;
 
 function makeSdkIcon(pathData: string, size: number, className?: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -48,11 +85,13 @@ export interface ToolbarOptions {
   readonly onPickDevice?: (id: string) => void;
   readonly onExtrasToggle?: (open: boolean) => void;
   readonly onDrawerToggle?: (open: boolean) => void;
+  readonly onStreamDrawerToggle?: (open: boolean) => void;
 }
 
 export interface ToolbarHandle {
   readonly update: (state: SimulatorState) => void;
   readonly isExtrasOpen: () => boolean;
+  readonly isStreamDrawerOpen: () => boolean;
 }
 
 export function createToolbar(
@@ -60,6 +99,8 @@ export function createToolbar(
   ctrl: FrameController,
   options: ToolbarOptions = {},
 ): ToolbarHandle {
+  ensureStreamUiStyles(document);
+
   const wrap = document.createElement('div');
   wrap.className = 'oc-bar-wrap';
 
@@ -83,11 +124,12 @@ export function createToolbar(
   const darkBox = document.createElement('div');
   const lockBox = document.createElement('div');
   const frameBox = document.createElement('div');
-  const qualityBox = document.createElement('div');
+  const streamBox = document.createElement('div');
+  streamBox.className = 'oc-slot-stream';
   const extrasToggleBox = document.createElement('div');
   actGroup.append(rotateBox, darkBox, lockBox);
   if (options.showFrameToggle) actGroup.append(frameBox);
-  actGroup.append(qualityBox, extrasToggleBox);
+  actGroup.append(streamBox, extrasToggleBox);
 
   const badgeBox = document.createElement('div');
   badgeBox.className = 'oc-slot-badge';
@@ -103,6 +145,14 @@ export function createToolbar(
   deviceListEl.className = 'oc-device-list';
   deviceListEl.setAttribute('role', 'listbox');
   deviceListEl.setAttribute('aria-label', 'Android devices');
+
+  // Inline expandable stream settings drawer (shared identically across panel & page)
+  const streamDrawerId = `oc-stream-drawer-${++nextStreamDomId}`;
+  const streamDrawer = document.createElement('section');
+  streamDrawer.id = streamDrawerId;
+  streamDrawer.className = 'oc-sdk oc-stream-drawer';
+  streamDrawer.setAttribute('aria-label', 'Stream settings');
+  streamDrawer.style.display = 'none';
 
   // TCP host:port connect widgets (mounted in deviceDrawer for panel, or extrasRow for page)
   const tcpInputBox = document.createElement('div');
@@ -138,7 +188,7 @@ export function createToolbar(
     tcpBtnBox.className = 'oc-tcp-btn';
     tcpRow.append(tcpInputBox, tcpBtnBox);
     deviceDrawer.append(deviceListEl, tcpRow);
-    wrap.append(row, deviceDrawer, extrasRow);
+    wrap.append(row, deviceDrawer, streamDrawer, extrasRow);
   } else {
     const tcpPair = document.createElement('div');
     tcpPair.className = 'oc-extra-pair';
@@ -146,7 +196,7 @@ export function createToolbar(
     tcpBtnBox.className = 'oc-extra-btn';
     tcpPair.append(tcpInputBox, tcpBtnBox);
     extrasRow.append(tcpPair);
-    wrap.append(row, extrasRow);
+    wrap.append(row, streamDrawer, extrasRow);
   }
 
   container.append(wrap);
@@ -154,6 +204,7 @@ export function createToolbar(
   let latest: SimulatorState | null = null;
   let extrasOpen = false;
   let deviceDrawerOpen = false;
+  let streamDrawerOpen = false;
   let apkValue = '';
   let urlValue = '';
   let tcpValue = '';
@@ -173,6 +224,17 @@ export function createToolbar(
     if (saved === target || (normTarget && normalizeTcpAddress(saved) === normTarget)) {
       await ctrl.host.storage.delete('selectedDevice').catch(() => undefined);
     }
+  }
+
+  function queueStorageOp(op: () => Promise<void>): Promise<void> {
+    const run = storageQueue.then(async () => {
+      await op().catch(() => undefined);
+    });
+    storageQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   function updateSavedTcpTargets(
@@ -231,14 +293,16 @@ export function createToolbar(
   let deviceSelect: ReturnType<typeof mountSelect> | null = null;
   let triggerBtn: HTMLButtonElement | null = null;
   let triggerValueEl: HTMLSpanElement | null = null;
+  let streamTriggerBtn: HTMLButtonElement | null = null;
 
   function setExtrasOpen(open: boolean): void {
     if (extrasOpen === open) return;
     extrasOpen = open;
     extrasRow.style.display = extrasOpen ? 'flex' : 'none';
     extrasToggleBtn.update({ variant: extrasOpen ? 'secondary' : 'ghost' });
-    if (extrasOpen && deviceDrawerOpen) {
-      setDeviceDrawerOpen(false);
+    if (extrasOpen) {
+      if (deviceDrawerOpen) setDeviceDrawerOpen(false);
+      if (streamDrawerOpen) setStreamDrawerOpen(false);
     }
     options.onExtrasToggle?.(extrasOpen);
   }
@@ -257,11 +321,47 @@ export function createToolbar(
     triggerBtn?.setAttribute('aria-expanded', deviceDrawerOpen ? 'true' : 'false');
     if (deviceDrawerOpen) {
       if (extrasOpen) setExtrasOpen(false);
+      if (streamDrawerOpen) setStreamDrawerOpen(false);
       document.addEventListener('pointerdown', onOutsideDrawerPointerDown, true);
     } else {
       document.removeEventListener('pointerdown', onOutsideDrawerPointerDown, true);
     }
     options.onDrawerToggle?.(deviceDrawerOpen);
+  }
+
+  const onOutsideStreamPointerDown = (ev: PointerEvent) => {
+    if (!streamDrawerOpen) return;
+    const t = ev.target;
+    if (t instanceof Node && (streamBox.contains(t) || streamDrawer.contains(t))) return;
+    setStreamDrawerOpen(false);
+  };
+
+  const onStreamEscapeKey = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape' || !streamDrawerOpen) return;
+    ev.preventDefault();
+    const activeEl = document.activeElement;
+    const insideDrawer = activeEl instanceof Node && streamDrawer.contains(activeEl);
+    setStreamDrawerOpen(false);
+    if (insideDrawer) {
+      streamTriggerBtn?.focus();
+    }
+  };
+
+  function setStreamDrawerOpen(open: boolean): void {
+    if (streamDrawerOpen === open) return;
+    streamDrawerOpen = open;
+    streamDrawer.style.display = streamDrawerOpen ? 'flex' : 'none';
+    streamTriggerBtn?.setAttribute('aria-expanded', streamDrawerOpen ? 'true' : 'false');
+    if (streamDrawerOpen) {
+      if (deviceDrawerOpen) setDeviceDrawerOpen(false);
+      if (extrasOpen) setExtrasOpen(false);
+      document.addEventListener('pointerdown', onOutsideStreamPointerDown, true);
+      document.addEventListener('keydown', onStreamEscapeKey, true);
+    } else {
+      document.removeEventListener('pointerdown', onOutsideStreamPointerDown, true);
+      document.removeEventListener('keydown', onStreamEscapeKey, true);
+    }
+    options.onStreamDrawerToggle?.(streamDrawerOpen);
   }
 
   if (options.inlineDevicePicker) {
@@ -413,26 +513,318 @@ export function createToolbar(
       })
     : null;
 
-  const qualityNext: Record<QualityPreset, QualityPreset> = {
-    full: 'balanced',
-    balanced: 'fast',
-    fast: 'full',
-  };
-  const qualityLabel: Record<QualityPreset, string> = {
-    full: '1:1',
-    balanced: '1:2',
-    fast: '1:3',
-  };
-  const qualityBtn = mountButton(qualityBox, {
-    label: '1:2',
-    variant: 'outline',
-    size: 'xs',
-    onClick: () => {
-      const q = qualityNext[latest?.quality ?? 'balanced'];
-      void ctrl.host.storage.set('quality', q).catch(() => undefined);
-      void ctrl.act('/quality', { value: q });
+  const streamDispatcher = createStreamConfigDispatcher({
+    getServerConfig: () => latest?.streamConfig ?? DEFAULT_STREAM_CONFIG,
+    sendConfig: async (config: StreamConfig) => {
+      const res = await ctrl.post('/stream-config', config);
+      return res.ok;
     },
+    persistConfig: (config: StreamConfig) => {
+      void queueStorageOp(() =>
+        ctrl.host.storage.set('streamConfig', streamConfigToStorage(config)),
+      );
+    },
+    onChange: () => syncStreamUi(),
   });
+
+  // Stream trigger button (replaces blind 1:1 / 1:2 / 1:3 cycle button)
+  streamTriggerBtn = document.createElement('button');
+  streamTriggerBtn.type = 'button';
+  streamTriggerBtn.className = 'oc-sdk oc-stream-trigger';
+  streamTriggerBtn.setAttribute('aria-expanded', 'false');
+  streamTriggerBtn.setAttribute('aria-controls', streamDrawerId);
+  streamTriggerBtn.dataset.applying = 'false';
+
+  const streamTriggerSpinner = document.createElement('span');
+  streamTriggerSpinner.className = 'oc-stream-spinner';
+  streamTriggerSpinner.setAttribute('aria-hidden', 'true');
+
+  const streamTriggerLabel = document.createElement('span');
+  streamTriggerLabel.className = 'oc-stream-trigger-label';
+  streamTriggerLabel.textContent = formatStreamTriggerLabel(DEFAULT_STREAM_CONFIG);
+
+  streamTriggerBtn.append(
+    makeSdkIcon(SLIDERS_PATH, 13, 'oc-stream-trigger-icon'),
+    streamTriggerSpinner,
+    streamTriggerLabel,
+    makeSdkIcon(CHEVRON_PATH, 12, 'oc-stream-trigger-chevron'),
+  );
+  streamBox.append(streamTriggerBtn);
+
+  // Build Stream Settings drawer DOM
+  const streamHeader = document.createElement('div');
+  streamHeader.className = 'oc-stream-header';
+
+  const presetsWrap = document.createElement('div');
+  presetsWrap.className = 'oc-stream-presets';
+  const presetsLabel = document.createElement('span');
+  presetsLabel.className = 'oc-stream-presets-label';
+  presetsLabel.textContent = 'Presets';
+  const presetGroupEl = document.createElement('div');
+  presetGroupEl.className = 'oc-stream-preset-group';
+  presetGroupEl.setAttribute('role', 'group');
+  presetGroupEl.setAttribute('aria-label', 'Stream presets');
+
+  const presetButtons = STREAM_PRESETS.map((preset) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'oc-stream-chip';
+    btn.textContent = preset.label;
+    btn.title = preset.summary;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.addEventListener('click', () => {
+      streamDispatcher.applyPreset(preset.id);
+    });
+    presetGroupEl.append(btn);
+    return { id: preset.id, btn };
+  });
+
+  const customTagEl = document.createElement('span');
+  customTagEl.className = 'oc-stream-custom-tag';
+  customTagEl.textContent = 'Custom';
+  customTagEl.style.display = 'none';
+
+  presetsWrap.append(presetsLabel, presetGroupEl, customTagEl);
+
+  const headerMeta = document.createElement('div');
+  headerMeta.className = 'oc-stream-header-meta';
+
+  const streamStatusEl = document.createElement('span');
+  streamStatusEl.className = 'oc-stream-status';
+  streamStatusEl.setAttribute('aria-live', 'polite');
+  streamStatusEl.dataset.applying = 'false';
+  const streamStatusSpinner = document.createElement('span');
+  streamStatusSpinner.className = 'oc-stream-spinner';
+  streamStatusSpinner.setAttribute('aria-hidden', 'true');
+  const streamStatusText = document.createElement('span');
+  streamStatusEl.append(streamStatusSpinner, streamStatusText);
+
+  const streamCloseBtn = document.createElement('button');
+  streamCloseBtn.type = 'button';
+  streamCloseBtn.className = 'oc-stream-close';
+  streamCloseBtn.setAttribute('aria-label', 'Close stream settings');
+  streamCloseBtn.title = 'Close (Esc)';
+  streamCloseBtn.append(makeSdkIcon(CLOSE_PATH, 14));
+  streamCloseBtn.addEventListener('click', () => {
+    setStreamDrawerOpen(false);
+    streamTriggerBtn?.focus();
+  });
+
+  headerMeta.append(streamStatusEl, streamCloseBtn);
+  streamHeader.append(presetsWrap, headerMeta);
+
+  const streamGrid = document.createElement('div');
+  streamGrid.className = 'oc-stream-grid';
+
+  interface RadioGroupHandle<T> {
+    readonly element: HTMLElement;
+    readonly hintEl: HTMLSpanElement | null;
+    readonly update: (selected: T) => void;
+  }
+
+  function createRadioGroup<T>(spec: {
+    readonly label: string;
+    readonly options: readonly StreamOption<T>[];
+    readonly hint?: string;
+    readonly fullSpan?: boolean;
+    readonly optionTitle?: (opt: StreamOption<T>) => string | undefined;
+    readonly onSelect: (value: T) => void;
+  }): RadioGroupHandle<T> {
+    const group = document.createElement('div');
+    group.className = 'oc-stream-group';
+    if (spec.fullSpan) group.dataset.span = 'full';
+
+    const head = document.createElement('div');
+    head.className = 'oc-stream-group-head';
+
+    const labelId = `oc-stream-lbl-${++nextStreamDomId}`;
+    const labelEl = document.createElement('span');
+    labelEl.id = labelId;
+    labelEl.className = 'oc-stream-label';
+    labelEl.textContent = spec.label;
+    head.append(labelEl);
+
+    let hintEl: HTMLSpanElement | null = null;
+    if (spec.hint !== undefined) {
+      hintEl = document.createElement('span');
+      hintEl.className = 'oc-stream-hint';
+      hintEl.textContent = spec.hint;
+      head.append(hintEl);
+    }
+
+    const chips = document.createElement('div');
+    chips.className = 'oc-stream-chips';
+    chips.setAttribute('role', 'radiogroup');
+    chips.setAttribute('aria-labelledby', labelId);
+
+    const buttons = spec.options.map((opt, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'oc-stream-chip';
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('aria-checked', 'false');
+      btn.tabIndex = idx === 0 ? 0 : -1;
+      btn.textContent = opt.label;
+      const tip = spec.optionTitle?.(opt);
+      if (tip) btn.title = tip;
+      btn.addEventListener('click', () => {
+        spec.onSelect(opt.value);
+      });
+      chips.append(btn);
+      return { value: opt.value, btn };
+    });
+
+    chips.addEventListener('keydown', (ev) => {
+      if (buttons.length === 0) return;
+      const curIdx = buttons.findIndex((b) => b.btn === document.activeElement);
+      if (curIdx === -1) return;
+      let nextIdx = -1;
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+        nextIdx = (curIdx + 1) % buttons.length;
+      } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+        nextIdx = curIdx <= 0 ? buttons.length - 1 : curIdx - 1;
+      } else if (ev.key === 'Home') {
+        nextIdx = 0;
+      } else if (ev.key === 'End') {
+        nextIdx = buttons.length - 1;
+      }
+      if (nextIdx !== -1) {
+        ev.preventDefault();
+        buttons[nextIdx]?.btn.focus();
+      }
+    });
+
+    group.append(head, chips);
+
+    return {
+      element: group,
+      hintEl,
+      update: (selected: T) => {
+        let matchedAny = false;
+        for (const item of buttons) {
+          const isSelected = item.value === selected;
+          if (isSelected) matchedAny = true;
+          item.btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
+          item.btn.tabIndex = isSelected ? 0 : -1;
+        }
+        if (!matchedAny && buttons[0]) {
+          buttons[0].btn.tabIndex = 0;
+        }
+      },
+    };
+  }
+
+  const maxSizeGroup = createRadioGroup({
+    label: 'Resolution',
+    options: STREAM_MAX_SIZE_OPTIONS,
+    onSelect: (maxSize) => streamDispatcher.applyPatch({ maxSize }),
+  });
+  const bitRateGroup = createRadioGroup({
+    label: 'Bitrate',
+    options: STREAM_BITRATE_OPTIONS,
+    onSelect: (bitRate) => streamDispatcher.applyPatch({ bitRate }),
+  });
+  const fpsGroup = createRadioGroup({
+    label: 'Frame rate',
+    options: STREAM_FPS_OPTIONS,
+    onSelect: (maxFps) => streamDispatcher.applyPatch({ maxFps }),
+  });
+  const codecGroup = createRadioGroup({
+    label: 'Codec',
+    options: STREAM_CODEC_OPTIONS,
+    hint: 'WebCodecs on Page · H.265 uses server decode',
+    optionTitle: (opt) =>
+      opt.value === 'h265'
+        ? 'Compact · server decode on Page'
+        : 'Hardware WebCodecs decode on Page',
+    onSelect: (codec) => streamDispatcher.applyPatch({ codec }),
+  });
+  const jpegQGroup = createRadioGroup({
+    label: 'Panel JPEG',
+    options: STREAM_JPEG_Q_OPTIONS,
+    hint: 'Instant · no stream restart',
+    fullSpan: true,
+    onSelect: (jpegQ) => streamDispatcher.applyPatch({ jpegQ }),
+  });
+
+  streamGrid.append(
+    maxSizeGroup.element,
+    bitRateGroup.element,
+    fpsGroup.element,
+    codecGroup.element,
+    jpegQGroup.element,
+  );
+  streamDrawer.append(streamHeader, streamGrid);
+
+  streamTriggerBtn.addEventListener('click', () => {
+    setStreamDrawerOpen(!streamDrawerOpen);
+  });
+  streamTriggerBtn.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && streamDrawerOpen) {
+      ev.preventDefault();
+      setStreamDrawerOpen(false);
+    } else if (ev.key === 'ArrowDown' && !streamDrawerOpen) {
+      ev.preventDefault();
+      setStreamDrawerOpen(true);
+      presetButtons[0]?.btn.focus();
+    }
+  });
+  streamDrawer.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && streamDrawerOpen) {
+      ev.preventDefault();
+      setStreamDrawerOpen(false);
+      streamTriggerBtn?.focus();
+    }
+  });
+
+  function syncStreamUi(): void {
+    const cfg = streamDispatcher.getEffectiveConfig();
+    const applying = streamDispatcher.isApplying();
+    const restarting = streamDispatcher.isRestarting();
+
+    streamTriggerLabel.textContent = formatStreamTriggerLabel(cfg);
+    if (streamTriggerBtn) {
+      streamTriggerBtn.dataset.applying = applying ? 'true' : 'false';
+      const tip = formatStreamTooltip(cfg, applying);
+      streamTriggerBtn.title = tip;
+      streamTriggerBtn.setAttribute('aria-label', tip);
+    }
+
+    const matchedPreset = matchingQualityPreset(cfg);
+    for (const item of presetButtons) {
+      item.btn.setAttribute('aria-pressed', matchedPreset === item.id ? 'true' : 'false');
+    }
+    customTagEl.style.display = matchedPreset === 'custom' ? '' : 'none';
+
+    maxSizeGroup.update(cfg.maxSize);
+    bitRateGroup.update(cfg.bitRate);
+    fpsGroup.update(cfg.maxFps);
+    codecGroup.update(cfg.codec);
+    jpegQGroup.update(cfg.jpegQ);
+
+    if (codecGroup.hintEl) {
+      if (cfg.codec === 'h265') {
+        codecGroup.hintEl.textContent = 'Compact · server decode on Page';
+        codecGroup.hintEl.dataset.tone = 'info';
+      } else {
+        codecGroup.hintEl.textContent = 'WebCodecs on Page · H.265 uses server decode';
+        delete codecGroup.hintEl.dataset.tone;
+      }
+    }
+
+    streamStatusEl.dataset.applying = applying ? 'true' : 'false';
+    if (applying) {
+      streamStatusText.textContent = restarting ? 'Restarting stream…' : 'Updating JPEG…';
+    } else if (latest?.stream.running && latest.stream.width > 0 && latest.stream.height > 0) {
+      streamStatusText.textContent = `${latest.stream.width}×${latest.stream.height} · ${latest.stream.fps} fps`;
+    } else if (latest?.active?.state === 'booted') {
+      streamStatusText.textContent = 'Stream idle';
+    } else {
+      streamStatusText.textContent = 'Applies on next stream';
+    }
+  }
+
+  syncStreamUi();
 
   const extrasToggleBtn = mountButton(extrasToggleBox, {
     label: options.inlineDevicePicker ? 'APK / URL' : 'APK / URL / TCP',
@@ -610,18 +1002,28 @@ export function createToolbar(
     if (restoredStorage) return;
     restoredStorage = true;
     try {
-      const [savedQuality, savedFramed, savedDevice, savedTcpRaw] = await Promise.all([
-        ctrl.host.storage.get('quality'),
-        options.showFrameToggle ? ctrl.host.storage.get('framed') : Promise.resolve(undefined),
-        !options.onPickDevice ? ctrl.host.storage.get('selectedDevice') : Promise.resolve(undefined),
-        ctrl.host.storage.get('savedTcpTargets'),
-      ]);
+      const [savedStreamConfigRaw, savedQuality, savedFramed, savedDevice, savedTcpRaw] =
+        await Promise.all([
+          ctrl.host.storage.get('streamConfig'),
+          ctrl.host.storage.get('quality'),
+          options.showFrameToggle ? ctrl.host.storage.get('framed') : Promise.resolve(undefined),
+          !options.onPickDevice ? ctrl.host.storage.get('selectedDevice') : Promise.resolve(undefined),
+          ctrl.host.storage.get('savedTcpTargets'),
+        ]);
 
-      if (
-        (savedQuality === 'full' || savedQuality === 'balanced' || savedQuality === 'fast') &&
-        savedQuality !== state.quality
-      ) {
-        await ctrl.post('/quality', { value: savedQuality }, { silent: true });
+      const storedStream = resolveStoredStreamConfig(savedStreamConfigRaw, savedQuality);
+      if (storedStream.config && !streamDispatcher.hasUserEdited()) {
+        if (storedStream.migratedFromLegacy) {
+          const migrated = storedStream.config;
+          await queueStorageOp(async () => {
+            await ctrl.host.storage.set('streamConfig', streamConfigToStorage(migrated));
+            await ctrl.host.storage.delete('quality');
+          });
+        }
+        const currentConfig = ctrl.getState()?.streamConfig ?? state.streamConfig;
+        if (!streamDispatcher.hasUserEdited() && !streamConfigEqual(storedStream.config, currentConfig)) {
+          await ctrl.post('/stream-config', storedStream.config, { silent: true });
+        }
       }
       if (
         options.showFrameToggle &&
@@ -714,6 +1116,7 @@ export function createToolbar(
 
   return {
     isExtrasOpen: () => extrasOpen,
+    isStreamDrawerOpen: () => streamDrawerOpen,
     update: (state: SimulatorState) => {
       latest = state;
       void restorePreferences(state);
@@ -750,7 +1153,7 @@ export function createToolbar(
       frameBtn?.update({
         variant: state.framed ? 'secondary' : 'outline',
       });
-      qualityBtn.update({ label: qualityLabel[state.quality] });
+      syncStreamUi();
       apkInstallBtn.update({ disabled: !booted });
       urlOpenBtn.update({ disabled: !booted });
       void apkField;

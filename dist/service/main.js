@@ -144,6 +144,7 @@ var createServiceHost = ({ env }) => {
 var patternExpressions = new Map;
 // node_modules/@openchamber/sdk/dist/contract.js
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
+var GUEST_REQUEST_RESPONSE_MAX = 8000000;
 var GUEST_GENERATE_LATE_KEEP_MS = 60 * 60000;
 var HOST_REQUEST_ERROR_CODES = [
   "HOST_UNAVAILABLE",
@@ -337,6 +338,7 @@ var readSurfaceResizeRequest = (body) => {
   return { width: Math.round(width), height: Math.round(height) };
 };
 // src/service/server.ts
+import { spawn as spawn4 } from "node:child_process";
 import http from "node:http";
 
 // src/core/adb.ts
@@ -474,13 +476,31 @@ function resolveScrcpyServer() {
   }
   return null;
 }
+var cachedBinaries = null;
 function resolveBinaries() {
+  const key = [
+    process.env.PATH ?? "",
+    process.env.ANDROID_HOME ?? "",
+    process.env.ANDROID_SDK_ROOT ?? "",
+    process.env.SCRCPY_SERVER_PATH ?? ""
+  ].join("|");
+  const now = Date.now();
+  if (cachedBinaries && cachedBinaries.key === key && now < cachedBinaries.expiresAt) {
+    return cachedBinaries.value;
+  }
   const sdkRoot = resolveSdkRoot();
   const adb = existingFile(sdkRoot ? path.join(sdkRoot, "platform-tools", "adb") : null) ?? findInPath("adb");
   const emulator = existingFile(sdkRoot ? path.join(sdkRoot, "emulator", "emulator") : null) ?? findInPath("emulator");
   const ffmpeg = findInPath("ffmpeg");
   const scrcpyServer = resolveScrcpyServer();
-  return { adb, emulator, ffmpeg, scrcpyServer, sdkRoot };
+  const value = { adb, emulator, ffmpeg, scrcpyServer, sdkRoot };
+  const allFound = Boolean(adb && emulator && ffmpeg && scrcpyServer);
+  cachedBinaries = {
+    key,
+    expiresAt: now + (allFound ? 30000 : 3000),
+    value
+  };
+  return value;
 }
 function androidToolEnv(sdkRoot) {
   const env = { ...process.env };
@@ -590,19 +610,29 @@ function readAvdMetadata(avdName) {
     return { model: null, apiLevel: null, screenWidth: null, screenHeight: null };
   }
 }
+var AVD_CACHE_TTL_MS = 15000;
+var avdCache = null;
+var deviceInfoCache = new Map;
 async function listAvds(bins = resolveBinaries()) {
   if (!bins.emulator)
     return [];
+  const cacheKey = `${bins.emulator}|${process.env.ANDROID_AVD_HOME ?? ""}`;
+  const now = Date.now();
+  if (avdCache && avdCache.key === cacheKey && now < avdCache.expiresAt) {
+    return avdCache.value;
+  }
   const res = await execText(bins.emulator, ["-list-avds"], {
     timeoutMs: 5000,
     env: androidToolEnv(bins.sdkRoot)
   });
   if (res.code !== 0)
     return [];
-  return res.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0 && !line.startsWith("INFO") && !line.startsWith("WARNING")).map((avdName) => ({
+  const list = res.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0 && !line.startsWith("INFO") && !line.startsWith("WARNING")).map((avdName) => ({
     avdName,
     ...readAvdMetadata(avdName)
   }));
+  avdCache = { key: cacheKey, expiresAt: now + AVD_CACHE_TTL_MS, value: list };
+  return list;
 }
 function parseAdbDevicesOutput(stdout) {
   const rows = [];
@@ -686,6 +716,12 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
   const runningAvdNames = new Set;
   const devices = [];
   const rawRows = adbRes && adbRes.code === 0 ? parseAdbDevicesOutput(adbRes.stdout) : [];
+  const activeReadySerials = new Set(rawRows.filter((r) => r.rawState === "device").map((r) => r.serial));
+  for (const cachedSerial of [...deviceInfoCache.keys()]) {
+    if (!activeReadySerials.has(cachedSerial)) {
+      deviceInfoCache.delete(cachedSerial);
+    }
+  }
   await Promise.all(rawRows.map(async (row) => {
     const isEmulator = row.serial.startsWith("emulator-");
     let avdName = null;
@@ -698,17 +734,27 @@ async function discoverDevices(bootingAvds = new Set, bins = resolveBinaries()) 
     } else if (row.rawState === "offline") {
       state = "offline";
     } else if (row.rawState === "device") {
+      const cached = deviceInfoCache.get(row.serial);
       const [booted, size, sdk, emuAvd] = await Promise.all([
-        queryDeviceBooted(row.serial, bins),
-        queryScreenSize(row.serial, bins),
-        queryApiLevel(row.serial, bins),
-        isEmulator ? queryEmulatorAvdName(row.serial, bins) : Promise.resolve(null)
+        cached?.bootCompleted ? Promise.resolve(true) : queryDeviceBooted(row.serial, bins),
+        cached && cached.screenWidth !== null && cached.screenHeight !== null ? Promise.resolve({ width: cached.screenWidth, height: cached.screenHeight }) : queryScreenSize(row.serial, bins),
+        cached && cached.apiLevel !== null ? Promise.resolve(cached.apiLevel) : queryApiLevel(row.serial, bins),
+        isEmulator ? cached && cached.avdName !== null ? Promise.resolve(cached.avdName) : queryEmulatorAvdName(row.serial, bins) : Promise.resolve(null)
       ]);
       state = booted ? "booted" : "booting";
       avdName = emuAvd;
       apiLevel = sdk;
       screenWidth = size?.width ?? null;
       screenHeight = size?.height ?? null;
+      if (booted) {
+        deviceInfoCache.set(row.serial, {
+          bootCompleted: true,
+          apiLevel,
+          avdName,
+          screenWidth,
+          screenHeight
+        });
+      }
     }
     if (avdName)
       runningAvdNames.add(avdName);
@@ -808,6 +854,7 @@ function bootAvd(avdName, options = {}, bins = resolveBinaries()) {
   return promise;
 }
 async function shutdownDevice(serial, bins = resolveBinaries()) {
+  deviceInfoCache.delete(serial);
   if (!bins.adb)
     throw new Error("adb binary not found.");
   if (serial.startsWith("emulator-")) {
@@ -877,6 +924,7 @@ async function setRotation(serial, degrees, bins = resolveBinaries()) {
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || "Failed to rotate device.");
   }
+  deviceInfoCache.delete(serial);
   return next;
 }
 async function installApk(serial, apkPathOrPaths, optionsOrBins = {}, maybeBins) {
@@ -2332,21 +2380,107 @@ async function executeAgentTool(tool, input, ctx = {}) {
 }
 
 // src/shared/types.ts
-var BLOB_CHUNK = 240000;
-function qualityMaxSize(quality) {
+function qualityStreamParams(quality) {
   switch (quality) {
     case "full":
-      return 0;
+      return { maxSize: 0, maxFps: 30, bitRate: 8000000, jpegQ: 4 };
     case "balanced":
-      return 1080;
+      return { maxSize: 1080, maxFps: 30, bitRate: 4000000, jpegQ: 6 };
     case "fast":
-      return 720;
+      return { maxSize: 720, maxFps: 15, bitRate: 1500000, jpegQ: 9 };
   }
+}
+function qualityStreamConfig(quality) {
+  return { ...qualityStreamParams(quality), codec: "h264" };
+}
+var DEFAULT_STREAM_CONFIG = qualityStreamConfig("balanced");
+function streamConfigEqual(a, b) {
+  return a.maxSize === b.maxSize && a.maxFps === b.maxFps && a.bitRate === b.bitRate && a.codec === b.codec && a.jpegQ === b.jpegQ;
+}
+function matchingQualityPreset(config) {
+  for (const preset of ["full", "balanced", "fast"]) {
+    if (streamConfigEqual(config, qualityStreamConfig(preset))) {
+      return preset;
+    }
+  }
+  return "custom";
+}
+function needsScrcpyRestart(prev, next) {
+  return prev.maxSize !== next.maxSize || prev.maxFps !== next.maxFps || prev.bitRate !== next.bitRate || prev.codec !== next.codec;
+}
+var STREAM_CONFIG_KEYS = new Set([
+  "maxSize",
+  "maxFps",
+  "bitRate",
+  "codec",
+  "jpegQ"
+]);
+function parseStreamConfigPatch(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const entries = Object.entries(raw);
+  if (entries.length === 0) {
+    return null;
+  }
+  let maxSize;
+  let maxFps;
+  let bitRate;
+  let codec;
+  let jpegQ;
+  for (const [key, value] of entries) {
+    if (!STREAM_CONFIG_KEYS.has(key)) {
+      return null;
+    }
+    switch (key) {
+      case "maxSize": {
+        if (typeof value !== "number" || !Number.isInteger(value) || value !== 0 && (value < 128 || value > 4096)) {
+          return null;
+        }
+        maxSize = value;
+        break;
+      }
+      case "maxFps": {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 120) {
+          return null;
+        }
+        maxFps = value;
+        break;
+      }
+      case "bitRate": {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 1e5 || value > 50000000) {
+          return null;
+        }
+        bitRate = value;
+        break;
+      }
+      case "codec": {
+        if (value !== "h264" && value !== "h265") {
+          return null;
+        }
+        codec = value;
+        break;
+      }
+      case "jpegQ": {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 31) {
+          return null;
+        }
+        jpegQ = value;
+        break;
+      }
+    }
+  }
+  return {
+    ...maxSize !== undefined ? { maxSize } : {},
+    ...maxFps !== undefined ? { maxFps } : {},
+    ...bitRate !== undefined ? { bitRate } : {},
+    ...codec !== undefined ? { codec } : {},
+    ...jpegQ !== undefined ? { jpegQ } : {}
+  };
 }
 
 // src/service/scrcpy.ts
 import { spawn as spawn3 } from "node:child_process";
-import { statSync } from "node:fs";
 import net from "node:net";
 var SCRCPY_SERVER_VERSION = "5.0.1";
 var AMOTION_ACTION_DOWN = 0;
@@ -2491,29 +2625,135 @@ class ScrcpyVideoParser {
     return { deviceName: this.deviceName, codecId: this.codecId };
   }
 }
+var JPEG_SOI = Buffer.from([255, 216]);
+var JPEG_EOI = Buffer.from([255, 217]);
+var CODEC_ID_H264 = 1748121140;
+var CODEC_ID_HEVC = 1748121141;
+var H264_AUD = Buffer.from([0, 0, 0, 1, 9, 240]);
+var HEVC_AUD = Buffer.from([0, 0, 0, 1, 70, 1, 80]);
+var MAX_FFMPEG_STDIN_BYTES = 2 * 1024 * 1024;
+function codecAudFor(codecId) {
+  if (codecId === CODEC_ID_H264)
+    return H264_AUD;
+  if (codecId === CODEC_ID_HEVC)
+    return HEVC_AUD;
+  return null;
+}
+function parseAvcCodecFromAnnexB(buf) {
+  const startPositions = [];
+  for (let i = 0;i + 3 <= buf.length; i += 1) {
+    if (buf[i] === 0 && buf[i + 1] === 0) {
+      if (buf[i + 2] === 1) {
+        startPositions.push({ offset: i, scLen: 3 });
+        i += 2;
+      } else if (i + 3 < buf.length && buf[i + 2] === 0 && buf[i + 3] === 1) {
+        startPositions.push({ offset: i, scLen: 4 });
+        i += 3;
+      }
+    }
+  }
+  for (let idx = 0;idx < startPositions.length; idx += 1) {
+    const cur = startPositions[idx];
+    const nalStart = cur.offset + cur.scLen;
+    const nalEnd = idx + 1 < startPositions.length ? startPositions[idx + 1].offset : buf.length;
+    if (nalStart >= nalEnd)
+      continue;
+    if ((buf[nalStart] & 31) !== 7)
+      continue;
+    const spsBytes = [];
+    let zeros = 0;
+    for (let j = nalStart + 1;j < nalEnd && spsBytes.length < 3; j += 1) {
+      const b = buf[j];
+      if (zeros >= 2 && b === 3) {
+        zeros = 0;
+        continue;
+      }
+      spsBytes.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    if (spsBytes.length < 3)
+      return null;
+    const hex = (n) => n.toString(16).padStart(2, "0");
+    return `avc1.${hex(spsBytes[0])}${hex(spsBytes[1])}${hex(spsBytes[2])}`;
+  }
+  return null;
+}
 
 class JpegFrameSplitter {
   buf = Buffer.alloc(0);
+  searchFrom = 2;
   push(chunk) {
     this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
     const frames = [];
     while (true) {
-      const soi = this.buf.indexOf(Buffer.from([255, 216]));
-      if (soi === -1) {
-        if (this.buf.length > 1)
-          this.buf = this.buf.subarray(this.buf.length - 1);
+      if (this.searchFrom === 2) {
+        const soi = this.buf.indexOf(JPEG_SOI);
+        if (soi === -1) {
+          if (this.buf.length > 1)
+            this.buf = this.buf.subarray(this.buf.length - 1);
+          break;
+        }
+        if (soi > 0)
+          this.buf = this.buf.subarray(soi);
+      }
+      if (this.buf.length < 4)
+        break;
+      const eoi = this.buf.indexOf(JPEG_EOI, this.searchFrom);
+      if (eoi === -1) {
+        this.searchFrom = Math.max(2, this.buf.length - 1);
         break;
       }
-      if (soi > 0)
-        this.buf = this.buf.subarray(soi);
-      const eoi = this.buf.indexOf(Buffer.from([255, 217]), 2);
-      if (eoi === -1)
-        break;
       const frame = Buffer.from(this.buf.subarray(0, eoi + 2));
       this.buf = this.buf.subarray(eoi + 2);
+      this.searchFrom = 2;
       frames.push(frame);
     }
     return frames;
+  }
+}
+
+class FfmpegPacketFeeder {
+  needKeyframe = true;
+  sentConfigForDecoder = false;
+  configHeader = null;
+  resetForDecoder(configHeader, waitForKeyframe = true, alreadySentConfig = false) {
+    this.needKeyframe = waitForKeyframe;
+    this.sentConfigForDecoder = alreadySentConfig;
+    this.configHeader = configHeader;
+  }
+  requireKeyframe() {
+    this.needKeyframe = true;
+  }
+  setConfigHeader(payload) {
+    this.configHeader = payload;
+  }
+  feed(stdin, pkt, codecId) {
+    if (pkt.config) {
+      this.configHeader = pkt.payload;
+      this.sentConfigForDecoder = true;
+      stdin.write(pkt.payload);
+      return true;
+    }
+    if (stdin.writableLength > MAX_FFMPEG_STDIN_BYTES) {
+      this.needKeyframe = true;
+      this.sentConfigForDecoder = false;
+      return false;
+    }
+    if (this.needKeyframe) {
+      if (!pkt.keyframe)
+        return false;
+      this.needKeyframe = false;
+    }
+    if (!this.sentConfigForDecoder && this.configHeader) {
+      stdin.write(this.configHeader);
+      this.sentConfigForDecoder = true;
+    }
+    stdin.write(pkt.payload);
+    const aud = codecAudFor(codecId);
+    if (aud) {
+      stdin.write(aud);
+    }
+    return true;
   }
 }
 async function allocateFreePort() {
@@ -2533,73 +2773,146 @@ async function allocateFreePort() {
     });
   });
 }
-async function connectVideoSocketWithDummyRetry(port, timeoutMs) {
+var SOCKET_RETRY_DELAYS_MS = [15, 25, 40, 60, 80];
+async function connectVideoSocketWithDummyRetry(port, timeoutMs, shouldAbort) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = null;
-  while (Date.now() < deadline) {
+  let attempt = 0;
+  while (Date.now() < deadline && !shouldAbort?.()) {
     try {
+      const remaining = Math.max(1, deadline - Date.now());
       const result = await new Promise((resolve, reject) => {
         const s = net.createConnection({ host: "127.0.0.1", port });
         let settled = false;
+        const cleanup = () => {
+          clearTimeout(attemptTimer);
+          if (abortCheckTimer)
+            clearInterval(abortCheckTimer);
+          s.off("error", finishErr);
+          s.off("close", onClose);
+          s.off("data", onData);
+        };
         const finishErr = (err) => {
           if (settled)
             return;
           settled = true;
+          cleanup();
           s.destroy();
           reject(err);
         };
-        s.once("error", finishErr);
-        s.once("close", () => {
+        const onClose = () => {
           finishErr(new Error("adb forward closed before scrcpy-server dummy byte"));
-        });
-        s.once("data", (chunk) => {
+        };
+        const onData = (chunk) => {
           if (settled)
             return;
           settled = true;
-          s.off("error", finishErr);
+          cleanup();
           s.setNoDelay(true);
           resolve({ sock: s, initialChunk: chunk });
-        });
+        };
+        const attemptTimer = setTimeout(() => {
+          finishErr(new Error(`Timed out waiting for scrcpy video socket on port ${port}`));
+        }, remaining);
+        const abortCheckTimer = shouldAbort ? setInterval(() => {
+          if (shouldAbort()) {
+            finishErr(new Error(`Aborted waiting for scrcpy video socket on port ${port}`));
+          }
+        }, 25) : null;
+        abortCheckTimer?.unref();
+        s.once("error", finishErr);
+        s.once("close", onClose);
+        s.once("data", onData);
       });
       return result;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
-      await new Promise((r) => setTimeout(r, 90));
+      if (shouldAbort?.())
+        break;
+      const delay = SOCKET_RETRY_DELAYS_MS[Math.min(attempt, SOCKET_RETRY_DELAYS_MS.length - 1)];
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, delay));
     }
   }
   throw lastErr ?? new Error(`Timed out waiting for scrcpy video socket on port ${port}`);
 }
-async function connectSocketWithRetry(port, timeoutMs) {
+async function connectSocketWithRetry(port, timeoutMs, shouldAbort) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = null;
-  while (Date.now() < deadline) {
+  let attempt = 0;
+  while (Date.now() < deadline && !shouldAbort?.()) {
     try {
+      const remaining = Math.max(1, deadline - Date.now());
       const sock = await new Promise((resolve, reject) => {
         const s = net.createConnection({ host: "127.0.0.1", port });
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(attemptTimer);
+          if (abortCheckTimer)
+            clearInterval(abortCheckTimer);
+          s.off("error", onErr);
+          s.off("close", onClose);
+          s.off("connect", onConnect);
+        };
         const onErr = (err) => {
+          if (settled)
+            return;
+          settled = true;
+          cleanup();
           s.destroy();
           reject(err);
         };
-        s.once("error", onErr);
-        s.once("connect", () => {
-          s.off("error", onErr);
+        const onClose = () => {
+          onErr(new Error(`adb forward closed while connecting to port ${port}`));
+        };
+        const onConnect = () => {
+          if (settled)
+            return;
+          settled = true;
+          cleanup();
           s.setNoDelay(true);
           resolve(s);
-        });
+        };
+        const attemptTimer = setTimeout(() => {
+          onErr(new Error(`Timed out connecting to scrcpy forward port ${port}`));
+        }, remaining);
+        const abortCheckTimer = shouldAbort ? setInterval(() => {
+          if (shouldAbort()) {
+            onErr(new Error(`Aborted connecting to scrcpy forward port ${port}`));
+          }
+        }, 25) : null;
+        abortCheckTimer?.unref();
+        s.once("error", onErr);
+        s.once("close", onClose);
+        s.once("connect", onConnect);
       });
       return sock;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
-      await new Promise((r) => setTimeout(r, 80));
+      if (shouldAbort?.())
+        break;
+      const delay = SOCKET_RETRY_DELAYS_MS[Math.min(attempt, SOCKET_RETRY_DELAYS_MS.length - 1)];
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, delay));
     }
   }
   throw lastErr ?? new Error(`Timed out connecting to scrcpy forward port ${port}`);
 }
-var pushedServerSizeCache = new Map;
 
 class ScrcpySession {
   serial;
   maxSize;
+  maxFps;
+  bitRate;
+  jpegQ;
+  codec;
+  codecOptions;
+  lazyFfmpeg;
+  skipPush;
+  onJarPushed;
+  onJarInvalidated;
+  execTextFn;
+  spawnFn;
   bins;
   callbacks;
   serverProc = null;
@@ -2614,34 +2927,71 @@ class ScrcpySession {
   clipboardWaiters = [];
   latestClipboard = null;
   configHeader = null;
-  constructor(serial, maxSize, callbacks, bins = resolveBinaries()) {
+  codecId = CODEC_ID_H264;
+  packetFeeder = new FfmpegPacketFeeder;
+  stopPromise = null;
+  forwardCleanupPromise = null;
+  constructor(serial, maxSizeOrOpts, callbacks, bins = resolveBinaries()) {
     this.serial = serial;
-    this.maxSize = maxSize;
+    const opts = typeof maxSizeOrOpts === "number" ? { maxSize: maxSizeOrOpts } : maxSizeOrOpts;
+    this.maxSize = opts.maxSize;
+    this.maxFps = opts.maxFps ?? 30;
+    this.bitRate = opts.bitRate ?? 4000000;
+    this.jpegQ = opts.jpegQ ?? 5;
+    this.codec = opts.codec ?? "h264";
+    this.codecOptions = opts.codecOptions;
+    this.lazyFfmpeg = opts.lazyFfmpeg ?? false;
+    this.skipPush = opts.skipPush ?? false;
+    this.onJarPushed = opts.onJarPushed;
+    this.onJarInvalidated = opts.onJarInvalidated;
+    this.execTextFn = opts.deps?.execText ?? execText;
+    this.spawnFn = opts.deps?.spawn ?? spawn3;
     this.callbacks = callbacks;
     this.bins = bins;
   }
   dimensions() {
     return { width: this.streamWidth, height: this.streamHeight };
   }
-  async start() {
-    if (!this.bins.adb || !this.bins.scrcpyServer || !this.bins.ffmpeg) {
-      throw new Error("adb, scrcpy-server, and ffmpeg are all required for scrcpy streaming.");
+  currentCodecId() {
+    return this.codecId;
+  }
+  getJpegQ() {
+    return this.jpegQ;
+  }
+  async pushServerJar() {
+    if (!this.bins.adb || !this.bins.scrcpyServer) {
+      throw new Error("adb and scrcpy-server are required for scrcpy streaming.");
     }
-    const serverSize = statSync(this.bins.scrcpyServer).size;
-    if (pushedServerSizeCache.get(this.serial) !== serverSize) {
-      const pushRes = await execText(this.bins.adb, ["-s", this.serial, "push", this.bins.scrcpyServer, "/data/local/tmp/scrcpy-server.jar"], { timeoutMs: 15000 });
-      if (pushRes.code !== 0) {
-        throw new Error(pushRes.stderr.trim() || "Failed to push scrcpy-server.jar");
-      }
-      pushedServerSizeCache.set(this.serial, serverSize);
+    const pushRes = await this.execTextFn(this.bins.adb, ["-s", this.serial, "push", this.bins.scrcpyServer, "/data/local/tmp/scrcpy-server.jar"], { timeoutMs: 15000 });
+    if (pushRes.code !== 0) {
+      throw new Error(pushRes.stderr.trim() || "Failed to push scrcpy-server.jar");
+    }
+    if (!this.closed) {
+      this.onJarPushed?.();
+    }
+  }
+  async launchAndConnect() {
+    if (!this.bins.adb) {
+      throw new Error("adb is required for scrcpy streaming.");
     }
     const scid = Math.floor(Math.random() * 2147483647);
     const scidHex = scid.toString(16).padStart(8, "0");
     const port = await allocateFreePort();
-    this.localPort = port;
-    const fwdRes = await execText(this.bins.adb, ["-s", this.serial, "forward", `tcp:${port}`, `localabstract:scrcpy_${scidHex}`], { timeoutMs: 5000 });
+    if (this.closed)
+      return;
+    const fwdRes = await this.execTextFn(this.bins.adb, ["-s", this.serial, "forward", `tcp:${port}`, `localabstract:scrcpy_${scidHex}`], { timeoutMs: 5000 });
     if (fwdRes.code !== 0) {
       throw new Error(fwdRes.stderr.trim() || "adb forward failed");
+    }
+    this.localPort = port;
+    if (this.closed) {
+      await this.execTextFn(this.bins.adb, ["-s", this.serial, "forward", "--remove", `tcp:${port}`], {
+        timeoutMs: 2000
+      }).catch(() => {
+        return;
+      });
+      this.localPort = 0;
+      return;
     }
     const serverArgs = [
       "-s",
@@ -2657,56 +3007,185 @@ class ScrcpySession {
       "video=true",
       "audio=false",
       "control=true",
-      "video_codec=h264",
+      `video_codec=${this.codec}`,
       `max_size=${this.maxSize}`,
-      "max_fps=30",
-      "video_bit_rate=4000000",
+      `max_fps=${this.maxFps}`,
+      `video_bit_rate=${this.bitRate}`,
+      ...this.codecOptions ? [`video_codec_options=${this.codecOptions}`] : [],
       "send_dummy_byte=true",
       "send_device_meta=true",
       "send_stream_meta=true",
       "send_frame_meta=true",
-      "stay_awake=true",
+      "stay_awake=false",
       "power_on=false",
-      "cleanup=true"
+      "cleanup=false"
     ];
-    const proc = spawn3(this.bins.adb, serverArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    const proc = this.spawnFn(this.bins.adb, serverArgs, { stdio: ["pipe", "pipe", "pipe"] });
     this.serverProc = proc;
-    let stderrTail = "";
-    proc.stderr.on("data", (d) => {
-      stderrTail = (stderrTail + d.toString("utf8")).slice(-1000);
-    });
-    proc.on("exit", (code) => {
-      if (!this.closed) {
-        this.callbacks.onError?.(new Error(stderrTail.trim() || `scrcpy-server exited (${code ?? "signal"})`));
+    let outputTail = "";
+    let connected = false;
+    let exitedEarly = false;
+    let exitCodeEarly = null;
+    let spawnError = null;
+    const appendOutput = (d) => {
+      outputTail = (outputTail + d.toString("utf8")).slice(-1000);
+    };
+    proc.stdout.on("data", appendOutput);
+    proc.stderr.on("data", appendOutput);
+    const onProcError = (err) => {
+      if (!connected) {
+        spawnError = err;
+        exitedEarly = true;
+        return;
+      }
+      if (!this.closed && this.serverProc === proc) {
+        this.callbacks.onError?.(err);
         this.stop();
       }
-    });
-    const { sock: videoSock, initialChunk } = await connectVideoSocketWithDummyRetry(port, 6000);
-    if (this.closed) {
-      videoSock.destroy();
-      return;
+    };
+    const onProcExit = (code) => {
+      if (!connected) {
+        exitCodeEarly = code;
+        exitedEarly = true;
+        return;
+      }
+      if (!this.closed && this.serverProc === proc) {
+        this.callbacks.onError?.(new Error(outputTail.trim() || `scrcpy-server exited (${code ?? "signal"})`));
+        this.stop();
+      }
+    };
+    proc.on("error", onProcError);
+    proc.on("exit", onProcExit);
+    let videoSock = null;
+    let controlSock = null;
+    try {
+      const videoRes = await connectVideoSocketWithDummyRetry(port, 6000, () => this.closed || exitedEarly);
+      videoSock = videoRes.sock;
+      if (this.closed) {
+        videoSock.destroy();
+        return;
+      }
+      if (exitedEarly) {
+        throw spawnError ?? new Error(outputTail.trim() || `scrcpy-server exited (${exitCodeEarly ?? "signal"})`);
+      }
+      controlSock = await connectSocketWithRetry(port, 3000, () => this.closed || exitedEarly);
+      if (this.closed) {
+        videoSock.destroy();
+        controlSock.destroy();
+        return;
+      }
+      if (exitedEarly) {
+        throw spawnError ?? new Error(outputTail.trim() || `scrcpy-server exited (${exitCodeEarly ?? "signal"})`);
+      }
+      connected = true;
+      this.videoSock = videoSock;
+      this.controlSock = controlSock;
+      this.wireControlReader(controlSock);
+      this.wireVideoReader(videoSock, videoRes.initialChunk);
+    } catch (err) {
+      proc.off("error", onProcError);
+      proc.off("exit", onProcExit);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }
+      if (this.serverProc === proc) {
+        this.serverProc = null;
+      }
+      if (videoSock && !videoSock.destroyed)
+        videoSock.destroy();
+      if (controlSock && !controlSock.destroyed)
+        controlSock.destroy();
+      if (this.localPort === port && this.bins.adb) {
+        this.localPort = 0;
+        this.execTextFn(this.bins.adb, ["-s", this.serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 2000 }).catch(() => {
+          return;
+        });
+      }
+      if (exitedEarly) {
+        throw spawnError ?? new Error(outputTail.trim() || `scrcpy-server exited (${exitCodeEarly ?? "signal"})`);
+      }
+      throw err;
     }
-    this.videoSock = videoSock;
-    const controlSock = await connectSocketWithRetry(port, 3000);
-    if (this.closed) {
-      controlSock.destroy();
-      return;
-    }
-    this.controlSock = controlSock;
-    this.wireControlReader(controlSock);
-    this.wireVideoReader(videoSock, initialChunk);
   }
-  restartDecoder(width, height) {
-    if (this.ffmpegProc) {
-      try {
-        this.ffmpegProc.stdin.end();
-        this.ffmpegProc.kill("SIGKILL");
-      } catch {}
-      this.ffmpegProc = null;
+  async start() {
+    if (!this.bins.adb || !this.bins.scrcpyServer) {
+      throw new Error("adb and scrcpy-server are required for scrcpy streaming.");
     }
+    if (!this.lazyFfmpeg && !this.bins.ffmpeg) {
+      throw new Error("ffmpeg is required for non-lazy scrcpy JPEG decoding.");
+    }
+    if (!this.skipPush) {
+      await this.pushServerJar();
+      if (this.closed)
+        return;
+      await this.launchAndConnect();
+      return;
+    }
+    try {
+      await this.launchAndConnect();
+    } catch {
+      if (this.closed)
+        return;
+      this.onJarInvalidated?.();
+      await this.pushServerJar();
+      if (this.closed)
+        return;
+      await this.launchAndConnect();
+    }
+  }
+  startDecoderWithReplay(replayPackets, options) {
+    const hasReplay = Boolean(replayPackets && replayPackets.length > 0);
+    const proc = this.restartDecoder(this.streamWidth, this.streamHeight, {
+      waitForKeyframe: !hasReplay,
+      alreadySentConfig: hasReplay
+    });
+    if (!proc)
+      return false;
+    if (hasReplay && replayPackets) {
+      for (const rp of replayPackets) {
+        this.packetFeeder.feed(proc.stdin, { kind: "frame", config: false, keyframe: rp.keyframe, pts: 0n, payload: rp.raw }, this.codecId);
+      }
+      if (options?.overflowed) {
+        this.packetFeeder.requireKeyframe();
+      }
+    }
+    return true;
+  }
+  ensureDecoder(replayPackets, options) {
+    if (this.closed || !this.bins.ffmpeg || this.streamWidth <= 0 || this.streamHeight <= 0) {
+      return false;
+    }
+    if (this.ffmpegProc)
+      return true;
+    return this.startDecoderWithReplay(replayPackets, options);
+  }
+  setJpegQuality(jpegQ, replayPackets, options) {
+    this.jpegQ = jpegQ;
+    if (this.closed || !this.bins.ffmpeg || this.streamWidth <= 0 || this.streamHeight <= 0 || this.ffmpegProc === null) {
+      return false;
+    }
+    return this.startDecoderWithReplay(replayPackets, options);
+  }
+  stopDecoder() {
+    const proc = this.ffmpegProc;
+    this.ffmpegProc = null;
+    if (proc) {
+      try {
+        proc.stdin.end();
+        proc.kill("SIGKILL");
+      } catch {}
+    }
+  }
+  restartDecoder(width, height, feederOpts) {
+    this.stopDecoder();
     if (this.closed || !this.bins.ffmpeg)
       return null;
-    const proc = spawn3(this.bins.ffmpeg, [
+    const decW = width;
+    const decH = height;
+    const inputFormat = this.codecId === CODEC_ID_HEVC || this.codec === "h265" ? "hevc" : "h264";
+    const proc = this.spawnFn(this.bins.ffmpeg, [
       "-v",
       "error",
       "-flags",
@@ -2718,9 +3197,13 @@ class ScrcpySession {
       "-threads",
       "1",
       "-f",
-      "h264",
+      inputFormat,
       "-i",
       "pipe:0",
+      "-threads",
+      "1",
+      "-thread_type",
+      "slice",
       "-strict",
       "unofficial",
       "-f",
@@ -2728,28 +3211,46 @@ class ScrcpySession {
       "-vcodec",
       "mjpeg",
       "-q:v",
-      "5",
+      String(this.jpegQ),
       "-flush_packets",
       "1",
       "pipe:1"
     ], { stdio: ["pipe", "pipe", "pipe"] });
     this.ffmpegProc = proc;
+    this.packetFeeder.resetForDecoder(this.configHeader, feederOpts?.waitForKeyframe ?? true, feederOpts?.alreadySentConfig ?? false);
     const splitter = new JpegFrameSplitter;
+    let stderrTail = "";
+    proc.stderr.on("data", (d) => {
+      stderrTail = (stderrTail + d.toString("utf8")).slice(-1000);
+    });
     proc.stdout.on("data", (chunk) => {
+      if (this.closed || this.ffmpegProc !== proc)
+        return;
       for (const jpeg of splitter.push(chunk)) {
-        if (this.closed)
+        if (this.closed || this.ffmpegProc !== proc)
           return;
         this.callbacks.onFrame({
           jpeg,
-          width: this.streamWidth || width,
-          height: this.streamHeight || height
+          width: decW,
+          height: decH
         });
       }
     });
     proc.stdin.on("error", () => {});
     proc.on("error", (err) => {
-      if (!this.closed)
-        this.callbacks.onError?.(err);
+      if (this.ffmpegProc === proc) {
+        this.ffmpegProc = null;
+        if (!this.closed)
+          this.callbacks.onError?.(err);
+      }
+    });
+    proc.on("exit", (code, signal) => {
+      if (this.ffmpegProc !== proc)
+        return;
+      this.ffmpegProc = null;
+      if (!this.closed && code !== 0) {
+        this.callbacks.onError?.(new Error(stderrTail.trim() || `ffmpeg exited (${code ?? signal ?? "unknown"})`));
+      }
     });
     return proc;
   }
@@ -2760,27 +3261,48 @@ class ScrcpySession {
         return;
       try {
         const packets = parser.push(chunk);
+        const parsedCodecId = parser.info().codecId;
+        if (parsedCodecId) {
+          this.codecId = parsedCodecId;
+        }
         for (const pkt of packets) {
           if (pkt.kind === "session") {
             const changed = pkt.width !== this.streamWidth || pkt.height !== this.streamHeight;
+            const hadDecoder = this.ffmpegProc !== null;
             this.streamWidth = pkt.width;
             this.streamHeight = pkt.height;
-            if (changed || !this.ffmpegProc) {
+            if (changed) {
               this.configHeader = null;
+            }
+            if (hadDecoder && changed || !this.lazyFfmpeg && (!hadDecoder || changed)) {
               this.restartDecoder(pkt.width, pkt.height);
             }
+            this.callbacks.onSession?.({
+              width: pkt.width,
+              height: pkt.height,
+              codecId: this.codecId
+            });
           } else {
             if (pkt.config) {
               this.configHeader = pkt.payload;
+              this.packetFeeder.setConfigHeader(pkt.payload);
             }
+            this.callbacks.onVideoPacket?.({
+              config: pkt.config,
+              keyframe: pkt.keyframe,
+              pts: pkt.pts,
+              payload: pkt.payload,
+              codecId: this.codecId,
+              width: this.streamWidth,
+              height: this.streamHeight
+            });
             let dec = this.ffmpegProc;
-            if (!dec && this.streamWidth > 0 && this.streamHeight > 0) {
+            if (!dec && !this.lazyFfmpeg && this.streamWidth > 0 && this.streamHeight > 0) {
               dec = this.restartDecoder(this.streamWidth, this.streamHeight);
-              if (!pkt.config && this.configHeader && dec) {
-                dec.stdin.write(this.configHeader);
-              }
             }
-            dec?.stdin.write(pkt.payload);
+            if (dec) {
+              this.packetFeeder.feed(dec.stdin, pkt, this.codecId);
+            }
           }
         }
       } catch (err) {
@@ -2867,29 +3389,49 @@ class ScrcpySession {
       this.sendControl(encodeGetClipboard(1));
     });
   }
-  async stop() {
-    if (this.closed)
-      return;
-    this.closed = true;
+  stop(options) {
+    if (!this.stopPromise) {
+      this.closed = true;
+      this.stopPromise = this.stopInternal(options);
+    }
+    if (options?.waitForForwardCleanup !== false) {
+      return this.stopPromise.then(() => this.forwardCleanupPromise ?? undefined);
+    }
+    return this.stopPromise;
+  }
+  async stopInternal(options) {
     try {
       this.videoSock?.destroy();
     } catch {}
     try {
       this.controlSock?.destroy();
     } catch {}
-    try {
-      this.ffmpegProc?.stdin.end();
-      this.ffmpegProc?.kill("SIGKILL");
-    } catch {}
-    try {
-      this.serverProc?.kill("SIGKILL");
-    } catch {}
+    this.stopDecoder();
+    const proc = this.serverProc;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {}
+          resolve();
+        }, 400);
+        proc.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
     if (this.localPort > 0 && this.bins.adb) {
-      await execText(this.bins.adb, ["-s", this.serial, "forward", "--remove", `tcp:${this.localPort}`], {
-        timeoutMs: 2000
-      }).catch(() => {
+      const cleanup = this.execTextFn(this.bins.adb, ["-s", this.serial, "forward", "--remove", `tcp:${this.localPort}`], { timeoutMs: 2000 }).then(() => {
+        return;
+      }, () => {
         return;
       });
+      this.forwardCleanupPromise = cleanup;
+      if (options?.waitForForwardCleanup !== false) {
+        await cleanup;
+      }
     }
     this.callbacks.onClose?.();
   }
@@ -3008,6 +3550,25 @@ class DeviceInputState {
       }));
     }
   }
+}
+function rescaleEventsIfSameOrientation(events, srcW, srcH, dstW, dstH) {
+  if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0)
+    return { ok: false };
+  if (srcW === dstW && srcH === dstH)
+    return { ok: true, events };
+  if (srcW > srcH !== dstW > dstH)
+    return { ok: false };
+  const mapped = events.map((ev) => {
+    if (ev.type === "pointer" || ev.type === "wheel") {
+      return {
+        ...ev,
+        x: Math.max(0, Math.min(dstW - 1, Math.round(ev.x / srcW * dstW))),
+        y: Math.max(0, Math.min(dstH - 1, Math.round(ev.y / srcH * dstH)))
+      };
+    }
+    return ev;
+  });
+  return { ok: true, events: mapped };
 }
 async function dispatchSurfaceEvents(params) {
   const { events, session, serial, screenWidth, screenHeight, state } = params;
@@ -3258,7 +3819,146 @@ function buildStatusView(state) {
 }
 
 // src/service/stream.ts
+import { statSync } from "node:fs";
 import { deflateSync } from "node:zlib";
+var MAX_GOP_RAW_BYTES = 4 * 1024 * 1024;
+var DEFAULT_AVC_CODEC = "avc1.42e01f";
+
+class H264GopAccumulator {
+  nextVideoSeq = 0;
+  decoderResetSeq = 1;
+  basePts = null;
+  configHeader = null;
+  codecString = null;
+  codecId = CODEC_ID_H264;
+  width = 0;
+  height = 0;
+  gopPackets = [];
+  gopStartSeq = 0;
+  gopBytes = 0;
+  gopOverflowed = false;
+  oversizedIdr = false;
+  resetSession(width = 0, height = 0, codecId = CODEC_ID_H264) {
+    this.width = width;
+    this.height = height;
+    this.codecId = codecId;
+    this.basePts = null;
+    this.configHeader = null;
+    this.codecString = null;
+    this.gopPackets = [];
+    this.gopStartSeq = 0;
+    this.gopBytes = 0;
+    this.gopOverflowed = false;
+    this.oversizedIdr = false;
+    this.decoderResetSeq = this.nextVideoSeq + 1;
+  }
+  pushPacket(pkt) {
+    if (pkt.width > 0 && pkt.height > 0) {
+      this.width = pkt.width;
+      this.height = pkt.height;
+    }
+    if (pkt.codecId) {
+      this.codecId = pkt.codecId;
+    }
+    if (pkt.config) {
+      this.configHeader = pkt.payload;
+      if (this.codecId === CODEC_ID_H264) {
+        const parsed = parseAvcCodecFromAnnexB(pkt.payload);
+        if (parsed)
+          this.codecString = parsed;
+      }
+      return false;
+    }
+    if (this.codecId !== CODEC_ID_H264) {
+      this.gopPackets = [];
+      this.gopStartSeq = 0;
+      this.gopBytes = 0;
+      return true;
+    }
+    if (this.basePts === null) {
+      this.basePts = pkt.pts;
+    }
+    const rawUs = Number(pkt.pts - this.basePts);
+    const timestampUs = Number.isFinite(rawUs) && rawUs >= 0 ? rawUs : 0;
+    if (pkt.keyframe) {
+      const fullAu = this.configHeader ? Buffer.concat([this.configHeader, pkt.payload]) : pkt.payload;
+      if (!this.codecString) {
+        const parsed = parseAvcCodecFromAnnexB(fullAu);
+        if (parsed)
+          this.codecString = parsed;
+      }
+      if (fullAu.length > MAX_GOP_RAW_BYTES) {
+        this.oversizedIdr = true;
+        this.gopPackets = [];
+        this.gopStartSeq = 0;
+        this.gopBytes = 0;
+        this.gopOverflowed = false;
+        this.decoderResetSeq = this.nextVideoSeq + 1;
+        return true;
+      }
+      this.oversizedIdr = false;
+      const seq = ++this.nextVideoSeq;
+      this.gopPackets = [{ seq, keyframe: true, timestampUs, raw: fullAu }];
+      this.gopStartSeq = seq;
+      this.gopBytes = fullAu.length;
+      this.gopOverflowed = false;
+      return true;
+    }
+    if (this.oversizedIdr || this.gopOverflowed || this.gopPackets.length === 0) {
+      return false;
+    }
+    if (this.gopBytes + pkt.payload.length > MAX_GOP_RAW_BYTES) {
+      this.gopOverflowed = true;
+      return false;
+    }
+    const seq = ++this.nextVideoSeq;
+    this.gopPackets.push({ seq, keyframe: false, timestampUs, raw: pkt.payload });
+    this.gopBytes += pkt.payload.length;
+    return true;
+  }
+  replayPackets() {
+    return this.gopPackets;
+  }
+  isOverflowed() {
+    return this.gopOverflowed;
+  }
+  query(afterSeq) {
+    if (this.codecId !== CODEC_ID_H264) {
+      return { kind: "jpeg-fallback", reason: "codec" };
+    }
+    if (this.oversizedIdr) {
+      return { kind: "jpeg-fallback", reason: "oversized-idr" };
+    }
+    if (this.gopPackets.length === 0) {
+      return { kind: "wait" };
+    }
+    const K = this.gopStartSeq;
+    const N = this.gopPackets[this.gopPackets.length - 1].seq;
+    if (afterSeq === N) {
+      return { kind: "wait" };
+    }
+    const codec = this.codecString ?? DEFAULT_AVC_CODEC;
+    const canDelta = afterSeq > 0 && afterSeq >= K - 1 && afterSeq >= this.decoderResetSeq && afterSeq < N;
+    if (canDelta) {
+      return {
+        kind: "h264",
+        reset: false,
+        codec,
+        width: this.width,
+        height: this.height,
+        packets: this.gopPackets.filter((p) => p.seq > afterSeq)
+      };
+    }
+    return {
+      kind: "h264",
+      reset: true,
+      codec,
+      width: this.width,
+      height: this.height,
+      packets: this.gopPackets
+    };
+  }
+}
 var CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0;i < 256; i += 1) {
@@ -3318,11 +4018,25 @@ function buildSolidPng(width, height, rgbHex) {
   ]);
 }
 var DEFAULT_PLACEHOLDER = buildSolidPng(360, 780, 1579035);
+function computeJarKey(jarPath) {
+  if (!jarPath)
+    return null;
+  try {
+    const st = statSync(jarPath);
+    return `${jarPath}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return jarPath;
+  }
+}
 
 class DeviceStream {
   serial;
   allocSeq;
-  quality;
+  jarCache;
+  resolveBinariesFn;
+  createSessionFn;
+  screencapPngFn;
+  config;
   title;
   scrcpy = null;
   fallbackTimer = null;
@@ -3331,21 +4045,41 @@ class DeviceStream {
   error = null;
   running = false;
   latest = null;
+  streamDimensions = null;
+  lastDimensions = null;
+  frameDimsBySeq = new Map;
   waiters = new Set;
+  videoWaiters = new Set;
   frameTimestamps = [];
+  packetTimestamps = [];
   lastViewerPollAt = 0;
-  startingPromise = null;
-  constructor(serial, quality, title, allocSeq) {
+  lastJpegViewerAt = 0;
+  jpegActive = false;
+  lazyScreencapTimer = null;
+  lifecycleQueue = Promise.resolve();
+  pendingConfig = null;
+  configCoalescePromise = null;
+  configVersion = 0;
+  generation = 0;
+  gop = new H264GopAccumulator;
+  constructor(serial, configOrQuality, title, allocSeq, options = {}) {
     this.serial = serial;
-    this.quality = quality;
+    this.config = typeof configOrQuality === "string" ? qualityStreamConfig(configOrQuality) : { ...configOrQuality };
     this.title = title;
     this.allocSeq = allocSeq;
+    this.jarCache = options.jarCache;
+    this.resolveBinariesFn = options.resolveBinaries ?? resolveBinaries;
+    this.createSessionFn = options.createSession ?? ((s, opts, callbacks, bins) => new ScrcpySession(s, opts, callbacks, bins));
+    this.screencapPngFn = options.screencapPng ?? screencapPng;
   }
   getScrcpySession() {
     return this.scrcpy;
   }
+  getConfig() {
+    return this.config;
+  }
   getQuality() {
-    return this.quality;
+    return matchingQualityPreset(this.config);
   }
   setTitle(title) {
     this.title = title;
@@ -3353,16 +4087,50 @@ class DeviceStream {
   current() {
     return this.latest;
   }
+  dimensions() {
+    if (this.mode === "scrcpy" && this.scrcpy) {
+      const scDims = this.scrcpy.dimensions();
+      if (scDims.width > 0 && scDims.height > 0) {
+        return scDims;
+      }
+    }
+    return this.streamDimensions ?? this.lastDimensions ?? (this.latest ? { width: this.latest.width, height: this.latest.height } : null);
+  }
+  dimensionsForSeq(seq) {
+    return this.frameDimsBySeq.get(seq) ?? (this.latest && this.latest.seq === seq ? { width: this.latest.width, height: this.latest.height } : null);
+  }
+  recordFrameDims(seq, width, height, updateStreamDims = true) {
+    if (width <= 0 || height <= 0)
+      return;
+    const dims = { width, height };
+    if (updateStreamDims) {
+      this.streamDimensions = dims;
+      this.lastDimensions = dims;
+    }
+    this.frameDimsBySeq.set(seq, dims);
+    while (this.frameDimsBySeq.size > 16) {
+      const oldest = this.frameDimsBySeq.keys().next().value;
+      if (oldest === undefined)
+        break;
+      this.frameDimsBySeq.delete(oldest);
+    }
+  }
   status() {
     const now = Date.now();
-    const recent = this.frameTimestamps.filter((t) => now - t <= 2000);
-    this.frameTimestamps = recent;
+    const sourceTimestamps = this.mode === "scrcpy" ? this.packetTimestamps : this.frameTimestamps;
+    const recent = sourceTimestamps.filter((t) => now - t <= 2000);
+    if (this.mode === "scrcpy") {
+      this.packetTimestamps = recent;
+    } else {
+      this.frameTimestamps = recent;
+    }
     const fps = recent.length > 0 ? Math.round(recent.length / 2 * 10) / 10 : 0;
+    const dims = this.streamDimensions ?? (this.latest ? { width: this.latest.width, height: this.latest.height } : null);
     return {
       running: this.running,
       mode: this.mode,
-      width: this.latest?.width ?? 0,
-      height: this.latest?.height ?? 0,
+      width: dims?.width ?? 0,
+      height: dims?.height ?? 0,
       fps,
       error: this.error
     };
@@ -3371,103 +4139,300 @@ class DeviceStream {
     this.lastViewerPollAt = Date.now();
     this.ensureIdleCheck();
   }
+  wakeWaiters() {
+    for (const wake of [...this.waiters])
+      wake();
+  }
+  wakeVideoWaiters() {
+    for (const wake of [...this.videoWaiters])
+      wake();
+  }
+  stopLazyJpegConsumers() {
+    this.jpegActive = false;
+    this.scrcpy?.stopDecoder();
+    if (this.lazyScreencapTimer) {
+      clearInterval(this.lazyScreencapTimer);
+      this.lazyScreencapTimer = null;
+    }
+    this.latest = null;
+  }
+  startLazyScreencapLoop(gen) {
+    if (this.lazyScreencapTimer || gen !== this.generation || !this.running)
+      return;
+    let inFlight = false;
+    const tick = async () => {
+      if (inFlight || !this.running || !this.jpegActive || this.generation !== gen)
+        return;
+      inFlight = true;
+      try {
+        const png = await this.screencapPngFn(this.serial);
+        if (!this.running || !this.jpegActive || this.generation !== gen)
+          return;
+        const w = png.length >= 24 ? png.readUInt32BE(16) : 1080;
+        const h = png.length >= 24 ? png.readUInt32BE(20) : 2400;
+        this.publishFrame("image/png", png, w, h, false);
+      } catch {} finally {
+        inFlight = false;
+      }
+    };
+    tick();
+    this.lazyScreencapTimer = setInterval(() => void tick(), 450);
+    this.lazyScreencapTimer.unref();
+  }
+  activateJpegBridge() {
+    if (!this.jpegActive || this.mode !== "scrcpy" || !this.scrcpy)
+      return;
+    const bins = this.resolveBinariesFn();
+    if (bins.ffmpeg) {
+      if (this.lazyScreencapTimer) {
+        clearInterval(this.lazyScreencapTimer);
+        this.lazyScreencapTimer = null;
+      }
+      this.scrcpy.ensureDecoder(this.gop.replayPackets(), { overflowed: this.gop.isOverflowed() });
+    } else {
+      this.startLazyScreencapLoop(this.generation);
+    }
+  }
+  ensureJpegConsumer() {
+    this.touchViewer();
+    this.lastJpegViewerAt = Date.now();
+    this.jpegActive = true;
+    this.activateJpegBridge();
+  }
   ensureIdleCheck() {
     if (this.idleTimer)
       return;
     this.idleTimer = setInterval(() => {
-      if (this.running && this.lastViewerPollAt > 0 && Date.now() - this.lastViewerPollAt > 45000) {
+      const now = Date.now();
+      if (this.jpegActive && this.waiters.size === 0 && this.lastJpegViewerAt > 0 && now - this.lastJpegViewerAt > 15000) {
+        this.stopLazyJpegConsumers();
+      }
+      if (this.running && this.waiters.size === 0 && this.videoWaiters.size === 0 && this.lastViewerPollAt > 0 && now - this.lastViewerPollAt > 45000) {
         this.stop();
       }
-    }, 1e4);
+    }, 5000);
     this.idleTimer.unref();
   }
-  async ensureStarted(quality) {
-    this.touchViewer();
-    if (quality && quality !== this.quality) {
-      this.quality = quality;
-      await this.stop();
-    }
-    if (this.running)
+  enqueueLifecycle(fn) {
+    const run = this.lifecycleQueue.then(fn, fn);
+    this.lifecycleQueue = run.then(() => {
       return;
-    if (this.startingPromise)
-      return this.startingPromise;
-    this.startingPromise = this.startInternal().finally(() => {
-      this.startingPromise = null;
+    }, () => {
+      return;
     });
-    return this.startingPromise;
+    return run;
   }
-  async startInternal() {
-    this.error = null;
-    const bins = resolveBinaries();
-    if (bins.adb && bins.scrcpyServer && bins.ffmpeg) {
+  async ensureStarted(configOrQuality) {
+    this.touchViewer();
+    const versionAtCall = this.configVersion;
+    const requested = configOrQuality === undefined ? undefined : typeof configOrQuality === "string" ? qualityStreamConfig(configOrQuality) : { ...configOrQuality };
+    return this.enqueueLifecycle(async () => {
+      if (requested && this.configVersion === versionAtCall && !streamConfigEqual(requested, this.config)) {
+        await this.applyConfigInternal(requested);
+      }
+      if (this.running)
+        return;
+      const gen = ++this.generation;
+      await this.startInternal(gen);
+    });
+  }
+  async setConfig(nextConfig) {
+    const normalized = { ...nextConfig };
+    this.configVersion += 1;
+    this.pendingConfig = normalized;
+    if (this.configCoalescePromise) {
+      return this.configCoalescePromise;
+    }
+    const promise = this.enqueueLifecycle(async () => {
       try {
-        const session = new ScrcpySession(this.serial, qualityMaxSize(this.quality), {
-          onFrame: ({ jpeg, width, height }) => {
-            this.mode = "scrcpy";
-            this.running = true;
-            this.error = null;
-            this.publishFrame("image/jpeg", jpeg, width, height, false);
-          },
-          onError: (err) => {
-            this.error = err.message;
-          },
-          onClose: () => {
-            if (this.scrcpy === session) {
-              this.scrcpy = null;
-              this.running = false;
-              this.mode = "off";
-            }
+        while (this.pendingConfig !== null) {
+          const target = this.pendingConfig;
+          this.pendingConfig = null;
+          await this.applyConfigInternal(target);
+        }
+      } finally {
+        if (this.configCoalescePromise === promise) {
+          this.configCoalescePromise = null;
+        }
+      }
+    });
+    this.configCoalescePromise = promise;
+    return promise;
+  }
+  async setQuality(quality) {
+    return this.setConfig(qualityStreamConfig(quality));
+  }
+  async applyConfigInternal(target) {
+    const prev = this.config;
+    if (streamConfigEqual(prev, target)) {
+      return;
+    }
+    this.config = target;
+    if (!this.running) {
+      return;
+    }
+    if (!needsScrcpyRestart(prev, target)) {
+      if (this.mode === "scrcpy" && this.scrcpy) {
+        const restarted = this.scrcpy.setJpegQuality(target.jpegQ, this.gop.replayPackets(), { overflowed: this.gop.isOverflowed() });
+        if (restarted) {
+          this.latest = null;
+        }
+      }
+      return;
+    }
+    const hadJpeg = this.jpegActive || this.waiters.size > 0;
+    this.latest = null;
+    this.generation += 1;
+    await this.stopInternal(false, { waitForForwardCleanup: false });
+    this.jpegActive = hadJpeg;
+    const gen = ++this.generation;
+    await this.startInternal(gen);
+  }
+  async startInternal(gen) {
+    if (gen !== this.generation)
+      return;
+    this.ensureIdleCheck();
+    this.error = null;
+    const cfg = this.config;
+    this.gop.resetSession(0, 0, cfg.codec === "h265" ? CODEC_ID_HEVC : CODEC_ID_H264);
+    const bins = this.resolveBinariesFn();
+    const jarKey = computeJarKey(bins.scrcpyServer);
+    const skipPush = Boolean(jarKey && this.jarCache?.get(this.serial) === jarKey);
+    if (bins.adb && bins.scrcpyServer) {
+      const session = this.createSessionFn(this.serial, {
+        maxSize: cfg.maxSize,
+        maxFps: cfg.maxFps,
+        bitRate: cfg.bitRate,
+        jpegQ: cfg.jpegQ,
+        codec: cfg.codec,
+        codecOptions: "i-frame-interval=1",
+        lazyFfmpeg: true,
+        skipPush,
+        onJarPushed: () => {
+          if (jarKey)
+            this.jarCache?.set(this.serial, jarKey);
+        },
+        onJarInvalidated: () => {
+          this.jarCache?.delete(this.serial);
+        }
+      }, {
+        onSession: ({ width, height, codecId }) => {
+          if (this.generation !== gen || this.scrcpy !== session)
+            return;
+          if (width > 0 && height > 0) {
+            this.streamDimensions = { width, height };
+            this.lastDimensions = { width, height };
           }
-        }, bins);
+          this.gop.resetSession(width, height, codecId);
+          this.wakeVideoWaiters();
+          this.activateJpegBridge();
+        },
+        onVideoPacket: (pkt) => {
+          if (this.generation !== gen || this.scrcpy !== session)
+            return;
+          if (!pkt.config) {
+            this.packetTimestamps.push(Date.now());
+          }
+          if (pkt.width > 0 && pkt.height > 0) {
+            this.streamDimensions = { width: pkt.width, height: pkt.height };
+            this.lastDimensions = { width: pkt.width, height: pkt.height };
+          }
+          if (this.gop.pushPacket(pkt)) {
+            this.wakeVideoWaiters();
+          }
+        },
+        onFrame: ({ jpeg, width, height }) => {
+          if (this.generation !== gen || this.scrcpy !== session)
+            return;
+          this.mode = "scrcpy";
+          this.running = true;
+          this.error = null;
+          this.publishFrame("image/jpeg", jpeg, width, height, false);
+        },
+        onError: (err) => {
+          if (this.generation === gen)
+            this.error = err.message;
+        },
+        onClose: () => {
+          if (this.scrcpy === session) {
+            this.scrcpy = null;
+            this.running = false;
+            this.mode = "off";
+            this.wakeWaiters();
+            this.wakeVideoWaiters();
+          }
+        }
+      }, bins);
+      try {
         this.scrcpy = session;
         this.running = true;
         this.mode = "scrcpy";
         await session.start();
-        setTimeout(() => {
-          if (this.running && !this.latest) {
-            this.captureSingleFallbackFrame();
-          }
-        }, 450);
+        if (gen !== this.generation || this.scrcpy !== session) {
+          await session.stop({ waitForForwardCleanup: false }).catch(() => {
+            return;
+          });
+          return;
+        }
+        this.activateJpegBridge();
+        if (bins.ffmpeg) {
+          const fallbackSeedTimer = setTimeout(() => {
+            if (this.running && this.jpegActive && this.generation === gen && this.scrcpy === session && !this.latest) {
+              this.captureSingleFallbackFrame(session, gen);
+            }
+          }, 900);
+          fallbackSeedTimer.unref();
+        }
         return;
       } catch (err) {
+        if (this.scrcpy === session) {
+          this.scrcpy = null;
+        }
+        await session.stop().catch(() => {
+          return;
+        });
+        if (gen !== this.generation)
+          return;
         this.error = err instanceof Error ? err.message : String(err);
-        await this.scrcpy?.stop();
-        this.scrcpy = null;
       }
     }
-    this.startScreencapFallback();
+    if (gen !== this.generation)
+      return;
+    this.startScreencapFallback(gen);
   }
-  async captureSingleFallbackFrame() {
+  async captureSingleFallbackFrame(session, gen) {
     try {
-      const [png, size] = await Promise.all([
-        screencapPng(this.serial),
-        queryScreenSize(this.serial)
-      ]);
-      const w = size?.width ?? (png.length >= 24 ? png.readUInt32BE(16) : 1080);
-      const h = size?.height ?? (png.length >= 24 ? png.readUInt32BE(20) : 2400);
-      if (!this.latest) {
+      const png = await this.screencapPngFn(this.serial);
+      const w = png.length >= 24 ? png.readUInt32BE(16) : 1080;
+      const h = png.length >= 24 ? png.readUInt32BE(20) : 2400;
+      if (this.running && this.generation === gen && this.scrcpy === session && !this.latest) {
         this.publishFrame("image/png", png, w, h, false);
       }
     } catch {}
   }
-  startScreencapFallback() {
-    if (this.fallbackTimer)
+  startScreencapFallback(gen) {
+    if (this.fallbackTimer || gen !== this.generation)
       return;
     this.running = true;
     this.mode = "screencap";
+    this.wakeVideoWaiters();
     let inFlight = false;
     const tick = async () => {
-      if (inFlight || !this.running)
+      if (inFlight || !this.running || this.generation !== gen)
         return;
       inFlight = true;
       try {
-        const png = await screencapPng(this.serial);
+        const png = await this.screencapPngFn(this.serial);
+        if (!this.running || this.generation !== gen)
+          return;
         const w = png.length >= 24 ? png.readUInt32BE(16) : 1080;
         const h = png.length >= 24 ? png.readUInt32BE(20) : 2400;
         this.error = null;
         this.publishFrame("image/png", png, w, h, false);
       } catch (err) {
-        this.error = err instanceof Error ? err.message : String(err);
+        if (this.generation === gen) {
+          this.error = err instanceof Error ? err.message : String(err);
+        }
       } finally {
         inFlight = false;
       }
@@ -3478,7 +4443,11 @@ class DeviceStream {
   }
   publishFrame(mime, bytes, width, height, placeholder) {
     const seq = this.allocSeq();
-    this.frameTimestamps.push(Date.now());
+    if (this.mode !== "scrcpy") {
+      this.frameTimestamps.push(Date.now());
+    }
+    const isScrcpyPngFallback = this.mode === "scrcpy" && mime === "image/png";
+    this.recordFrameDims(seq, width, height, !isScrcpyPngFallback || !this.streamDimensions);
     this.latest = {
       seq,
       mime,
@@ -3488,9 +4457,7 @@ class DeviceStream {
       title: this.title,
       placeholder
     };
-    for (const wake of this.waiters)
-      wake();
-    this.waiters.clear();
+    this.wakeWaiters();
   }
   async waitForFrame(afterSeq, waitMs, abortSignal) {
     this.touchViewer();
@@ -3504,9 +4471,17 @@ class DeviceStream {
         clearTimeout(timer);
         this.waiters.delete(onWake);
         abortSignal?.removeEventListener("abort", onAbort);
+        const now = Date.now();
+        this.lastViewerPollAt = now;
+        if (this.jpegActive)
+          this.lastJpegViewerAt = now;
         resolve(frame);
       };
       const onWake = () => {
+        if (!this.running) {
+          done(null);
+          return;
+        }
         if (this.latest && this.latest.seq > afterSeq)
           done(this.latest);
       };
@@ -3516,26 +4491,91 @@ class DeviceStream {
       abortSignal?.addEventListener("abort", onAbort, { once: true });
     });
   }
-  async stop() {
+  async waitForVideo(afterSeq, waitMs, abortSignal) {
+    this.touchViewer();
+    const check = () => {
+      if (this.mode === "screencap") {
+        return { kind: "jpeg-fallback", reason: "screencap" };
+      }
+      const res = this.gop.query(afterSeq);
+      return res.kind === "wait" ? null : res;
+    };
+    const immediate = check();
+    if (immediate)
+      return immediate;
+    if (waitMs <= 0)
+      return null;
+    return new Promise((resolve) => {
+      const done = (res) => {
+        clearTimeout(timer);
+        this.videoWaiters.delete(onWake);
+        abortSignal?.removeEventListener("abort", onAbort);
+        this.lastViewerPollAt = Date.now();
+        resolve(res);
+      };
+      const onWake = () => {
+        if (!this.running) {
+          done(null);
+          return;
+        }
+        const next = check();
+        if (next)
+          done(next);
+      };
+      const onAbort = () => done(null);
+      const timer = setTimeout(() => done(null), waitMs);
+      this.videoWaiters.add(onWake);
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  async stopInternal(wakeFrameWaiters = true, options) {
     this.running = false;
     this.mode = "off";
+    this.streamDimensions = null;
+    this.jpegActive = false;
+    this.frameTimestamps = [];
+    this.packetTimestamps = [];
     if (this.fallbackTimer) {
       clearInterval(this.fallbackTimer);
       this.fallbackTimer = null;
+    }
+    if (this.lazyScreencapTimer) {
+      clearInterval(this.lazyScreencapTimer);
+      this.lazyScreencapTimer = null;
     }
     if (this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
     }
+    if (wakeFrameWaiters) {
+      this.wakeWaiters();
+    }
+    this.wakeVideoWaiters();
     const s = this.scrcpy;
     this.scrcpy = null;
-    await s?.stop();
+    await s?.stop(options);
+  }
+  async stop() {
+    this.generation += 1;
+    this.pendingConfig = null;
+    this.running = false;
+    this.mode = "off";
+    const earlyScrcpy = this.scrcpy;
+    earlyScrcpy?.stop().catch(() => {
+      return;
+    });
+    return this.enqueueLifecycle(() => this.stopInternal(true));
   }
 }
 
 class StreamManager {
   streams = new Map;
+  pushedJarKeys = new Map;
+  options;
   nextSeq = 0;
+  constructor(options = {}) {
+    this.options = options;
+  }
   allocSeq = () => {
     this.nextSeq += 1;
     return this.nextSeq;
@@ -3543,10 +4583,26 @@ class StreamManager {
   get(serial) {
     return this.streams.get(serial) ?? null;
   }
-  getOrCreate(serial, quality, title) {
+  hasCachedJar(serial) {
+    return this.pushedJarKeys.has(serial);
+  }
+  getOrCreate(serial, configOrQuality, title) {
     let stream = this.streams.get(serial);
     if (!stream) {
-      stream = new DeviceStream(serial, quality, title, this.allocSeq);
+      stream = new DeviceStream(serial, configOrQuality, title, this.allocSeq, {
+        jarCache: {
+          get: (s) => this.pushedJarKeys.get(s) ?? null,
+          set: (s, key) => {
+            this.pushedJarKeys.set(s, key);
+          },
+          delete: (s) => {
+            this.pushedJarKeys.delete(s);
+          }
+        },
+        resolveBinaries: this.options.resolveBinaries,
+        createSession: this.options.createSession,
+        screencapPng: this.options.screencapPng
+      });
       this.streams.set(serial, stream);
     } else {
       stream.setTitle(title);
@@ -3564,15 +4620,23 @@ class StreamManager {
       placeholder: true
     };
   }
+  async applyConfig(config) {
+    await Promise.all([...this.streams.values()].map((stream) => stream.setConfig(config)));
+  }
+  async applyQuality(quality) {
+    await this.applyConfig(qualityStreamConfig(quality));
+  }
   async stopAllExcept(keepSerials) {
     for (const [serial, stream] of this.streams) {
       if (!keepSerials.has(serial)) {
         this.streams.delete(serial);
+        this.pushedJarKeys.delete(serial);
         await stream.stop();
       }
     }
   }
   async stop(serial) {
+    this.pushedJarKeys.delete(serial);
     const stream = this.streams.get(serial);
     if (!stream)
       return;
@@ -3582,6 +4646,7 @@ class StreamManager {
   async stopAll() {
     const all = [...this.streams.values()];
     this.streams.clear();
+    this.pushedJarKeys.clear();
     await Promise.all(all.map((s) => s.stop()));
   }
 }
@@ -3612,9 +4677,13 @@ function createSimulatorService(options) {
   const sessionSelections = new Map;
   const appearanceBySerial = new Map;
   const rotationBySerial = new Map;
+  const appearanceSyncedAt = new Map;
+  const rotationSyncedAt = new Map;
+  const METADATA_SYNC_TTL_MS = 1e4;
+  let activeRefresh = null;
   let devicesCache = [];
   let selectedId = null;
-  let quality = "balanced";
+  let streamConfig = { ...DEFAULT_STREAM_CONFIG };
   let framed = true;
   let surfaceController = "none";
   let agentActiveUntil = 0;
@@ -3624,18 +4693,60 @@ function createSimulatorService(options) {
   const placeholderWaiters = new Set;
   let lastPlaceholderKey = "";
   let lastPlaceholderSeq = 0;
-  const blobs = new Map;
-  const BLOBS_MAX = 8;
-  function putBlob(id, base64) {
-    blobs.delete(id);
-    blobs.set(id, base64);
-    while (blobs.size > BLOBS_MAX) {
-      const oldest = blobs.keys().next().value;
-      if (!oldest)
-        break;
-      blobs.delete(oldest);
-    }
-    return { id, length: base64.length };
+  const MAX_PAGE_FRAME_RAW_BYTES = Math.floor((GUEST_REQUEST_RESPONSE_MAX - 512) * 0.75);
+  function transcodePngToJpeg(pngBytes, ffmpegBin) {
+    if (!ffmpegBin)
+      return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const proc = spawn4(ffmpegBin, [
+        "-v",
+        "error",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-i",
+        "pipe:0",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-q:v",
+        "6",
+        "pipe:1"
+      ], { stdio: ["pipe", "pipe", "ignore"] });
+      const chunks = [];
+      let total = 0;
+      let done = false;
+      const finish = (res) => {
+        if (done)
+          return;
+        done = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+        finish(null);
+      }, 3000);
+      proc.stdout.on("data", (c) => {
+        total += c.length;
+        if (total <= GUEST_REQUEST_RESPONSE_MAX)
+          chunks.push(c);
+      });
+      proc.on("error", () => finish(null));
+      proc.on("close", (code) => {
+        if (code === 0 && chunks.length > 0 && total <= GUEST_REQUEST_RESPONSE_MAX) {
+          finish(Buffer.concat(chunks, total));
+        } else {
+          finish(null);
+        }
+      });
+      proc.stdin.on("error", () => finish(null));
+      proc.stdin.end(pngBytes);
+    });
   }
   function pageInputOf(serial) {
     let st = pageInputStates.get(serial);
@@ -3693,6 +4804,8 @@ function createSimulatorService(options) {
   function clearDeviceMetadata(serial) {
     appearanceBySerial.delete(serial);
     rotationBySerial.delete(serial);
+    appearanceSyncedAt.delete(serial);
+    rotationSyncedAt.delete(serial);
   }
   function pickActiveDevice(devices) {
     if (selectedId) {
@@ -3725,44 +4838,94 @@ function createSimulatorService(options) {
       return;
     });
   }
-  async function refreshDevices(syncMetadata = false) {
-    const next = await deps.discoverDevices(bootingAvds);
-    devicesCache = next;
-    pickActiveDevice(next);
-    const bootedDevices = next.filter((d) => Boolean(d.state === "booted" && d.serial));
-    if (syncMetadata && bootedDevices.length > 0) {
-      await Promise.all(bootedDevices.map(async (dev) => {
-        const [app, rot] = await Promise.all([
-          deps.getAppearance(dev.serial),
-          deps.getRotation(dev.serial)
-        ]);
-        if (app !== null)
-          appearanceBySerial.set(dev.serial, app);
-        else
-          appearanceBySerial.delete(dev.serial);
-        rotationBySerial.set(dev.serial, rot);
-      }));
+  async function refreshDevices(syncMetadata = false, refreshOptions) {
+    const force = Boolean(refreshOptions?.force);
+    if (!force && activeRefresh) {
+      if (syncMetadata)
+        activeRefresh.syncMetadata = true;
+      return activeRefresh.promise;
     }
-    const bootedIds = new Set(bootedDevices.map((d) => d.serial));
-    for (const d of next) {
-      if (d.state === "booted" && d.serial) {
-        streams.get(d.serial)?.setTitle(d.label);
+    if (force) {
+      while (activeRefresh) {
+        try {
+          await activeRefresh.promise;
+        } catch {}
       }
     }
-    for (const existing of [...pageInputStates.keys()]) {
-      if (!bootedIds.has(existing))
-        pageInputStates.delete(existing);
-    }
-    for (const existing of [...appearanceBySerial.keys()]) {
-      if (!bootedIds.has(existing))
-        appearanceBySerial.delete(existing);
-    }
-    for (const existing of [...rotationBySerial.keys()]) {
-      if (!bootedIds.has(existing))
-        rotationBySerial.delete(existing);
-    }
-    updateAgentInstructions(next);
-    return next;
+    const job = {
+      promise: Promise.resolve([]),
+      syncMetadata,
+      force
+    };
+    activeRefresh = job;
+    const run = (async () => {
+      try {
+        const next = await deps.discoverDevices(bootingAvds);
+        devicesCache = next;
+        pickActiveDevice(next);
+        const bootedDevices = next.filter((d) => Boolean(d.state === "booted" && d.serial));
+        if (job.syncMetadata && bootedDevices.length > 0) {
+          const now = Date.now();
+          await Promise.all(bootedDevices.map(async (dev) => {
+            const appSynced = appearanceSyncedAt.get(dev.serial);
+            const rotSynced = rotationSyncedAt.get(dev.serial);
+            const needApp = job.force || appSynced === undefined || now - appSynced >= METADATA_SYNC_TTL_MS;
+            const needRot = job.force || rotSynced === undefined || now - rotSynced >= METADATA_SYNC_TTL_MS;
+            if (!needApp && !needRot)
+              return;
+            const [app, rot] = await Promise.all([
+              needApp ? deps.getAppearance(dev.serial) : Promise.resolve(undefined),
+              needRot ? deps.getRotation(dev.serial) : Promise.resolve(undefined)
+            ]);
+            if (needApp) {
+              if (app !== null && app !== undefined)
+                appearanceBySerial.set(dev.serial, app);
+              else
+                appearanceBySerial.delete(dev.serial);
+              appearanceSyncedAt.set(dev.serial, Date.now());
+            }
+            if (needRot && rot !== undefined) {
+              rotationBySerial.set(dev.serial, rot);
+              rotationSyncedAt.set(dev.serial, Date.now());
+            }
+          }));
+        }
+        const bootedIds = new Set(bootedDevices.map((d) => d.serial));
+        for (const d of next) {
+          if (d.state === "booted" && d.serial) {
+            streams.get(d.serial)?.setTitle(d.label);
+          }
+        }
+        for (const existing of [...pageInputStates.keys()]) {
+          if (!bootedIds.has(existing))
+            pageInputStates.delete(existing);
+        }
+        for (const existing of [...appearanceBySerial.keys()]) {
+          if (!bootedIds.has(existing))
+            appearanceBySerial.delete(existing);
+        }
+        for (const existing of [...rotationBySerial.keys()]) {
+          if (!bootedIds.has(existing))
+            rotationBySerial.delete(existing);
+        }
+        for (const existing of [...appearanceSyncedAt.keys()]) {
+          if (!bootedIds.has(existing))
+            appearanceSyncedAt.delete(existing);
+        }
+        for (const existing of [...rotationSyncedAt.keys()]) {
+          if (!bootedIds.has(existing))
+            rotationSyncedAt.delete(existing);
+        }
+        updateAgentInstructions(next);
+        return next;
+      } finally {
+        if (activeRefresh === job) {
+          activeRefresh = null;
+        }
+      }
+    })();
+    job.promise = run;
+    return run;
   }
   function buildStateSnapshot(targetId) {
     const bins = deps.resolveBinaries();
@@ -3782,7 +4945,8 @@ function createSimulatorService(options) {
         fps: 0,
         error: null
       },
-      quality,
+      quality: matchingQualityPreset(streamConfig),
+      streamConfig,
       framed,
       appearance: activeSerial ? appearanceBySerial.get(activeSerial) ?? null : null,
       rotation: activeSerial ? rotationBySerial.get(activeSerial) ?? 0 : 0,
@@ -3933,8 +5097,9 @@ function createSimulatorService(options) {
       res.writeHead(204).end();
       return;
     }
-    const stream = streams.getOrCreate(active.serial, quality, active.label);
-    await stream.ensureStarted(quality);
+    const stream = streams.getOrCreate(active.serial, streamConfig, active.label);
+    await stream.ensureStarted(streamConfig);
+    stream.ensureJpegConsumer();
     const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
     if (!frame || frame.bytes.length > SURFACE_FRAME_MAX_BYTES) {
       res.writeHead(204).end();
@@ -3968,23 +5133,41 @@ function createSimulatorService(options) {
       return;
     }
     const stream = streams.get(active.serial);
-    const current = stream?.current();
-    if (!stream || !current || current.placeholder) {
+    if (!stream) {
+      json(res, 409, { error: "No simulator picture yet" });
+      return;
+    }
+    if (!stream.status().running) {
+      await stream.ensureStarted(streamConfig);
+    }
+    const current = stream.current();
+    if (current?.placeholder) {
+      json(res, 409, { error: "No simulator picture yet" });
+      return;
+    }
+    const targetDims = stream.dimensions();
+    if (!targetDims || targetDims.width <= 0 || targetDims.height <= 0) {
       json(res, 409, { error: "No simulator picture yet" });
       return;
     }
     const clientSeqHeader = req.headers[SURFACE_FRAME_SEQ_HEADER];
     const clientSeq = typeof clientSeqHeader === "string" ? Number.parseInt(clientSeqHeader, 10) : 0;
-    if (clientSeq > 0 && current.seq > 0 && Math.abs(current.seq - clientSeq) > 120) {
+    if (clientSeq > 0 && current && current.seq > 0 && Math.abs(current.seq - clientSeq) > 120) {
       json(res, 409, { error: "Stale frame" });
       return;
     }
+    const srcDims = (clientSeq > 0 ? stream.dimensionsForSeq(clientSeq) : null) ?? (current && !current.placeholder ? { width: current.width, height: current.height } : null) ?? targetDims;
+    const rescaled = rescaleEventsIfSameOrientation(batch.events, srcDims.width, srcDims.height, targetDims.width, targetDims.height);
+    if (!rescaled.ok) {
+      json(res, 409, { error: "Stale frame orientation" });
+      return;
+    }
     await dispatchSurfaceEvents({
-      events: batch.events,
+      events: rescaled.events,
       session: stream.getScrcpySession(),
       serial: active.serial,
-      screenWidth: current.width,
-      screenHeight: current.height,
+      screenWidth: targetDims.width,
+      screenHeight: targetDims.height,
       state: surfaceInputState
     });
     res.writeHead(204).end();
@@ -4004,24 +5187,109 @@ function createSimulatorService(options) {
     }
     const abortCtrl = new AbortController;
     res.on("close", () => abortCtrl.abort());
-    const stream = streams.getOrCreate(target.serial, quality, target.label);
-    await stream.ensureStarted(quality);
+    const stream = streams.getOrCreate(target.serial, streamConfig, target.label);
+    await stream.ensureStarted(streamConfig);
+    stream.ensureJpegConsumer();
     const frame = await stream.waitForFrame(after, waitMs, abortCtrl.signal);
     if (!frame) {
       res.writeHead(204).end();
       return;
     }
-    const base64 = frame.bytes.toString("base64");
-    const data = putBlob(`page-${target.serial}-${frame.seq}`, base64);
+    let outBytes = frame.bytes;
+    let outMime = frame.mime;
+    if (outBytes.length > MAX_PAGE_FRAME_RAW_BYTES) {
+      if (outMime === "image/png") {
+        const jpeg = await transcodePngToJpeg(outBytes, deps.resolveBinaries().ffmpeg);
+        if (jpeg && jpeg.length <= MAX_PAGE_FRAME_RAW_BYTES) {
+          outBytes = jpeg;
+          outMime = "image/jpeg";
+        }
+      }
+      if (outBytes.length > MAX_PAGE_FRAME_RAW_BYTES) {
+        const skipped = { seq: frame.seq, skipped: true };
+        json(res, 200, skipped);
+        return;
+      }
+    }
+    const base64 = outBytes.toString("base64");
     const payload = {
       seq: frame.seq,
-      mime: frame.mime,
+      mime: outMime,
       width: frame.width,
       height: frame.height,
       rotation: rotationBySerial.get(target.serial) ?? 0,
-      data
+      data: base64
     };
-    json(res, 200, payload);
+    const serialized = JSON.stringify(payload);
+    if (Buffer.byteLength(serialized, "utf8") > GUEST_REQUEST_RESPONSE_MAX) {
+      const skipped = { seq: frame.seq, skipped: true };
+      json(res, 200, skipped);
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    });
+    res.end(serialized);
+  }
+  async function handlePageVideo(res, url) {
+    const serialParam = url.searchParams.get("serial") ?? "";
+    const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+    const reqWait = Number.parseInt(url.searchParams.get("wait") ?? "0", 10) || 0;
+    const waitMs = Math.max(0, Math.min(1e4, reqWait));
+    if (devicesCache.length === 0) {
+      await refreshDevices(false);
+    }
+    const target = devicesCache.find((d) => d.id === serialParam || d.serial === serialParam);
+    if (!target || target.state !== "booted" || !target.serial) {
+      res.writeHead(204).end();
+      return;
+    }
+    const abortCtrl = new AbortController;
+    res.on("close", () => abortCtrl.abort());
+    const stream = streams.getOrCreate(target.serial, streamConfig, target.label);
+    await stream.ensureStarted(streamConfig);
+    const result = await stream.waitForVideo(after, waitMs, abortCtrl.signal);
+    if (!result) {
+      res.writeHead(204).end();
+      return;
+    }
+    if (result.kind === "jpeg-fallback") {
+      const fallbackPayload = {
+        mode: "jpeg-fallback",
+        reason: result.reason
+      };
+      json(res, 200, fallbackPayload);
+      return;
+    }
+    const payload = {
+      mode: "h264",
+      reset: result.reset,
+      codec: result.codec,
+      width: result.width,
+      height: result.height,
+      rotation: rotationBySerial.get(target.serial) ?? 0,
+      packets: result.packets.map((p) => ({
+        seq: p.seq,
+        keyframe: p.keyframe,
+        timestampUs: p.timestampUs,
+        data: p.raw.toString("base64")
+      }))
+    };
+    const serialized = JSON.stringify(payload);
+    if (Buffer.byteLength(serialized, "utf8") > GUEST_REQUEST_RESPONSE_MAX) {
+      const fallbackPayload = {
+        mode: "jpeg-fallback",
+        reason: "oversized-payload"
+      };
+      json(res, 200, fallbackPayload);
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    });
+    res.end(serialized);
   }
   async function handlePageInput(req, res) {
     const raw = await readBody(req);
@@ -4044,23 +5312,31 @@ function createSimulatorService(options) {
       return;
     }
     const stream = streams.get(dev.serial);
-    const current = stream?.current();
-    if (!stream || !current) {
+    if (!stream) {
       json(res, 409, { error: "No stream frame" });
       return;
     }
-    const w = typeof parsed.width === "number" && parsed.width > 0 ? parsed.width : current.width;
-    const h = typeof parsed.height === "number" && parsed.height > 0 ? parsed.height : current.height;
-    if (w !== current.width || h !== current.height) {
+    if (!stream.status().running) {
+      await stream.ensureStarted(streamConfig);
+    }
+    const targetDims = stream.dimensions();
+    if (!targetDims || targetDims.width <= 0 || targetDims.height <= 0) {
+      json(res, 409, { error: "No stream frame" });
+      return;
+    }
+    const srcW = typeof parsed.width === "number" && parsed.width > 0 ? parsed.width : targetDims.width;
+    const srcH = typeof parsed.height === "number" && parsed.height > 0 ? parsed.height : targetDims.height;
+    const rescaled = rescaleEventsIfSameOrientation(batch.events, srcW, srcH, targetDims.width, targetDims.height);
+    if (!rescaled.ok) {
       json(res, 409, { error: "Stale frame dimensions" });
       return;
     }
     await dispatchSurfaceEvents({
-      events: batch.events,
+      events: rescaled.events,
       session: stream.getScrcpySession(),
       serial: dev.serial,
-      screenWidth: current.width,
-      screenHeight: current.height,
+      screenWidth: targetDims.width,
+      screenHeight: targetDims.height,
       state: pageInputOf(dev.serial)
     });
     res.writeHead(204).end();
@@ -4091,8 +5367,9 @@ function createSimulatorService(options) {
       surfaceController = notice.controller;
       if (notice.controller !== "user") {
         const active = pickActiveDevice(devicesCache);
-        const cur = active?.serial ? streams.get(active.serial)?.current() : null;
-        surfaceInputState.resetTouch(active?.serial ? streams.get(active.serial)?.getScrcpySession() ?? null : null, cur?.width ?? 0, cur?.height ?? 0);
+        const activeStream = active?.serial ? streams.get(active.serial) : null;
+        const dims = activeStream?.dimensions() ?? null;
+        surfaceInputState.resetTouch(activeStream?.getScrcpySession() ?? null, dims?.width ?? 0, dims?.height ?? 0);
       }
       res.writeHead(204).end();
       return;
@@ -4129,20 +5406,12 @@ function createSimulatorService(options) {
       await handlePageFrame(res, url);
       return;
     }
-    if (method === "POST" && pathname === "/page/input") {
-      await handlePageInput(req, res);
+    if (method === "GET" && pathname === "/page/video") {
+      await handlePageVideo(res, url);
       return;
     }
-    if (method === "GET" && pathname === "/blob") {
-      const id = url.searchParams.get("id") ?? "";
-      const offset = Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0;
-      const blob = blobs.get(id);
-      if (!blob || offset < 0 || offset >= blob.length) {
-        json(res, 404, { error: "gone" });
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
-      res.end(blob.slice(offset, offset + BLOB_CHUNK));
+    if (method === "POST" && pathname === "/page/input") {
+      await handlePageInput(req, res);
       return;
     }
     if (method === "GET" && pathname === "/state") {
@@ -4179,6 +5448,9 @@ function createSimulatorService(options) {
           else
             appearanceBySerial.delete(match.serial);
           rotationBySerial.set(match.serial, rot);
+          const now = Date.now();
+          appearanceSyncedAt.set(match.serial, now);
+          rotationSyncedAt.set(match.serial, now);
         }
       }
       json(res, 200, buildStateSnapshot());
@@ -4202,11 +5474,11 @@ function createSimulatorService(options) {
       try {
         const msg = await connectTcpDeduped(normalized);
         disconnectedTcpTargets.delete(normalized);
-        await refreshDevices(true);
+        await refreshDevices(true, { force: true });
         const matched = findDeviceMatch(devicesCache, normalized) ?? findDeviceMatch(devicesCache, rawAddress);
         if (matched && body.select !== false) {
           selectedId = matched.id;
-          if (matched.state === "booted" && matched.serial) {
+          if (matched.state === "booted" && matched.serial && (!appearanceSyncedAt.has(matched.serial) || !rotationSyncedAt.has(matched.serial))) {
             const [app, rot] = await Promise.all([
               deps.getAppearance(matched.serial),
               deps.getRotation(matched.serial)
@@ -4216,6 +5488,9 @@ function createSimulatorService(options) {
             else
               appearanceBySerial.delete(matched.serial);
             rotationBySerial.set(matched.serial, rot);
+            const now = Date.now();
+            appearanceSyncedAt.set(matched.serial, now);
+            rotationSyncedAt.set(matched.serial, now);
           }
         }
         noteAction(msg);
@@ -4260,7 +5535,7 @@ function createSimulatorService(options) {
         if (body.select !== false)
           selectedId = booted.id;
         noteAction(`Booted ${booted.label}`);
-        await refreshDevices(true);
+        await refreshDevices(true, { force: true });
         wakePlaceholderWaiters();
         json(res, 200, buildStateSnapshot());
       } finally {
@@ -4289,7 +5564,7 @@ function createSimulatorService(options) {
       clearSessionSelectionsForSerial(serial);
       clearDeviceMetadata(serial);
       noteAction(msg);
-      await refreshDevices(false);
+      await refreshDevices(false, { force: true });
       wakePlaceholderWaiters();
       json(res, 200, buildStateSnapshot());
       return;
@@ -4344,6 +5619,7 @@ function createSimulatorService(options) {
       }
       const nextRotation = await withDeviceLock(serial, () => deps.setRotation(serial, body.rotation));
       rotationBySerial.set(serial, nextRotation);
+      rotationSyncedAt.set(serial, Date.now());
       noteAction(`Rotated to ${nextRotation}°`);
       json(res, 200, buildStateSnapshot(body.id));
       return;
@@ -4371,6 +5647,7 @@ function createSimulatorService(options) {
         return deps.setAppearance(serial, nextMode);
       });
       appearanceBySerial.set(serial, appliedAppearance);
+      appearanceSyncedAt.set(serial, Date.now());
       noteAction(`Appearance: ${appliedAppearance}`);
       json(res, 200, buildStateSnapshot(body.id));
       return;
@@ -4382,16 +5659,30 @@ function createSimulatorService(options) {
         return;
       }
       if (body.value === "full" || body.value === "balanced" || body.value === "fast") {
-        quality = body.value;
-        const active = pickActiveDevice(devicesCache);
-        if (active?.serial) {
-          const s = streams.get(active.serial);
-          if (s)
-            await s.ensureStarted(quality);
-        }
-        noteAction(`Stream quality: ${quality}`);
+        streamConfig = qualityStreamConfig(body.value);
+        await streams.applyConfig(streamConfig);
+        noteAction(`Stream quality: ${body.value}`);
       }
-      json(res, 200, buildStateSnapshot());
+      json(res, 200, buildStateSnapshot(url.searchParams.get("id")));
+      return;
+    }
+    if (method === "POST" && pathname === "/stream-config") {
+      const body = await readJsonObject(req);
+      if (!body) {
+        json(res, 400, { error: "Invalid JSON body", message: "Invalid JSON body" });
+        return;
+      }
+      const patch = parseStreamConfigPatch(body);
+      if (!patch) {
+        const msg = "Invalid stream config patch: provide at least one valid field (maxSize, maxFps, bitRate, codec, jpegQ).";
+        json(res, 400, { error: msg, message: msg });
+        return;
+      }
+      streamConfig = { ...streamConfig, ...patch };
+      await streams.applyConfig(streamConfig);
+      const preset = matchingQualityPreset(streamConfig);
+      noteAction(preset === "custom" ? `Stream config: ${streamConfig.maxSize === 0 ? "Native" : `${streamConfig.maxSize}p`} ${streamConfig.maxFps}fps ${streamConfig.codec.toUpperCase()}` : `Stream quality: ${preset}`);
+      json(res, 200, buildStateSnapshot(url.searchParams.get("id")));
       return;
     }
     if (method === "POST" && pathname === "/frame") {
@@ -4401,7 +5692,7 @@ function createSimulatorService(options) {
         return;
       }
       framed = body.on !== false;
-      json(res, 200, buildStateSnapshot());
+      json(res, 200, buildStateSnapshot(url.searchParams.get("id")));
       return;
     }
     if (method === "POST" && pathname === "/open-url") {
@@ -4485,7 +5776,7 @@ function createSimulatorService(options) {
         clearDeviceMetadata(serial);
         wakePlaceholderWaiters();
       }
-      await refreshDevices(true);
+      await refreshDevices(true, { force: true });
       json(res, 200, buildStatusView(buildStateSnapshot()));
       return;
     }
@@ -4519,17 +5810,22 @@ function createSimulatorService(options) {
               disconnectedTcpTargets.delete(norm);
           }
           listRefreshed = true;
-          await refreshDevices(true);
+          await refreshDevices(true, { force: true });
         },
         onScrcpyTap: async (serial, x, y, holdMs = 45) => {
           const stream = streams.get(serial);
           const session = stream?.getScrcpySession();
-          const cur = stream?.current();
-          if (!session || !cur || cur.width <= 0 || cur.height <= 0)
+          const dims = stream?.dimensions() ?? null;
+          if (!session || !dims || dims.width <= 0 || dims.height <= 0)
             return false;
           const dev = devicesCache.find((d) => d.serial === serial);
-          const sx = dev?.screenWidth && dev.screenWidth > 0 ? Math.round(x / dev.screenWidth * cur.width) : x;
-          const sy = dev?.screenHeight && dev.screenHeight > 0 ? Math.round(y / dev.screenHeight * cur.height) : y;
+          let devW = dev?.screenWidth ?? 0;
+          let devH = dev?.screenHeight ?? 0;
+          if (devW > 0 && devH > 0 && dims.width > dims.height !== devW > devH) {
+            [devW, devH] = [devH, devW];
+          }
+          const sx = devW > 0 ? Math.round(x / devW * dims.width) : x;
+          const sy = devH > 0 ? Math.round(y / devH * dims.height) : y;
           const pointerId = nextAgentPointerId;
           nextAgentPointerId = nextAgentPointerId >= 9n ? 2n : nextAgentPointerId + 1n;
           const ok1 = session.sendControl(encodeTouchEvent({
@@ -4537,8 +5833,8 @@ function createSimulatorService(options) {
             pointerId,
             x: sx,
             y: sy,
-            screenWidth: cur.width,
-            screenHeight: cur.height
+            screenWidth: dims.width,
+            screenHeight: dims.height
           }));
           await new Promise((r) => setTimeout(r, Math.max(40, holdMs)));
           const ok2 = session.sendControl(encodeTouchEvent({
@@ -4546,8 +5842,8 @@ function createSimulatorService(options) {
             pointerId,
             x: sx,
             y: sy,
-            screenWidth: cur.width,
-            screenHeight: cur.height
+            screenWidth: dims.width,
+            screenHeight: dims.height
           }));
           return ok1 && ok2;
         },
@@ -4569,8 +5865,10 @@ function createSimulatorService(options) {
         const record = data;
         if (reqBody.tool === "android_device" && reqBody.input?.action === "rotate" && typeof record.serial === "string" && (record.rotation === 0 || record.rotation === 90 || record.rotation === 180 || record.rotation === 270)) {
           rotationBySerial.set(record.serial, record.rotation);
+          rotationSyncedAt.set(record.serial, Date.now());
         } else if (reqBody.tool === "android_device" && reqBody.input?.action === "appearance" && typeof record.serial === "string" && (record.appearance === "light" || record.appearance === "dark")) {
           appearanceBySerial.set(record.serial, record.appearance);
+          appearanceSyncedAt.set(record.serial, Date.now());
         } else if (reqBody.tool === "android_device" && reqBody.input?.action === "shutdown" && typeof record.serial === "string") {
           const serial = record.serial;
           await streams.stop(serial);
@@ -4580,7 +5878,7 @@ function createSimulatorService(options) {
           clearDeviceMetadata(serial);
           wakePlaceholderWaiters();
           if (!listRefreshed) {
-            await refreshDevices(true);
+            await refreshDevices(true, { force: true });
           }
         }
       }

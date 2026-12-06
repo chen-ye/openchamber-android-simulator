@@ -7,20 +7,20 @@
       html, body {
         margin: 0;
         padding: 0;
-        background: var(--oc-background, transparent);
-        color: var(--oc-foreground, inherit);
-        font-family: var(--oc-font, system-ui, sans-serif);
+        background: var(--surface-background, var(--oc-bg, transparent));
+        color: var(--surface-foreground, var(--oc-fg, inherit));
+        font-family: var(--font-sans, var(--oc-font, system-ui, sans-serif));
         overflow-x: hidden;
         overflow-y: auto;
       }
       #root {
-        padding: 6px 8px;
+        padding: 6px 10px;
         box-sizing: border-box;
       }
       .oc-bar-wrap {
         display: flex;
         flex-direction: column;
-        gap: 6px;
+        gap: 8px;
       }
       .oc-bar-row {
         display: flex;
@@ -55,8 +55,8 @@
       .oc-device-drawer {
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        padding: 6px;
+        gap: 10px;
+        padding: 10px 12px;
         border-radius: var(--radius, var(--oc-radius, 9px));
         border: 1px solid var(--oc-sdk-edge, var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.25))));
         background: var(--surface-elevated, var(--oc-elevated, rgba(128, 128, 128, 0.06)));
@@ -93,8 +93,8 @@
       .oc-tcp-row {
         display: flex;
         align-items: flex-start;
-        gap: 6px;
-        padding-top: 6px;
+        gap: 8px;
+        padding-top: 10px;
         border-top: 1px solid var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.22)));
       }
       .oc-tcp-field {
@@ -108,10 +108,10 @@
       .oc-extras-row {
         display: flex;
         align-items: flex-start;
-        gap: 6px;
+        gap: 10px;
         flex-wrap: wrap;
-        padding-top: 6px;
-        border-top: 1px solid var(--oc-border, rgba(128, 128, 128, 0.25));
+        padding-top: 10px;
+        border-top: 1px solid var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.25)));
       }
       .oc-extra-pair {
         display: flex;

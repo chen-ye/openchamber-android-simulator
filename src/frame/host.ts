@@ -25,7 +25,7 @@ export interface FrameController {
     body?: unknown,
     options?: { readonly silent?: boolean },
   ) => Promise<FramePostResult>;
-  readonly refresh: () => Promise<void>;
+  readonly refresh: (forceRefresh?: boolean) => Promise<void>;
 }
 
 export function startFrame(options: {
@@ -39,6 +39,7 @@ export function startFrame(options: {
   let busy = false;
   let pollTimer: number | null = null;
   let stopped = false;
+  let lastFullRefreshAt = 0;
 
   function alignStateToTarget(state: FrameActionState): FrameActionState {
     const target = options.targetId?.();
@@ -55,6 +56,18 @@ export function startFrame(options: {
     };
   }
 
+  function withTargetQuery(path: string): string {
+    const target = options.targetId?.();
+    if (
+      target &&
+      !path.includes('?') &&
+      (path === '/stream-config' || path === '/quality' || path === '/frame')
+    ) {
+      return `${path}?id=${encodeURIComponent(target)}`;
+    }
+    return path;
+  }
+
   async function postInternal(
     path: string,
     body?: unknown,
@@ -63,7 +76,7 @@ export function startFrame(options: {
     try {
       const res = await host.serviceRequest({
         method: 'POST',
-        path,
+        path: withTargetQuery(path),
         body: JSON.stringify(body ?? {}),
       });
       if (res.status >= 400) {
@@ -112,8 +125,8 @@ export function startFrame(options: {
         busy = false;
       }
     },
-    refresh: async () => {
-      await pollOnce(true);
+    refresh: async (forceRefresh = true) => {
+      await pollOnce(forceRefresh);
     },
   };
 
@@ -130,6 +143,9 @@ export function startFrame(options: {
         path: q ? `/state?${q}` : '/state',
       });
       if (res.status === 200) {
+        if (forceRefresh) {
+          lastFullRefreshAt = Date.now();
+        }
         const raw = JSON.parse(res.body) as FrameActionState;
         currentState = alignStateToTarget(raw);
         options.onState(currentState, ctrl);
@@ -143,10 +159,11 @@ export function startFrame(options: {
     if (pollTimer !== null) window.clearTimeout(pollTimer);
     if (stopped || document.visibilityState === 'hidden') return;
     const isBusy =
-      currentState?.devices.some((d) => d.state === 'booting') ||
-      currentState?.stream.running === false;
+      Boolean(currentState?.devices.some((d) => d.state === 'booting')) ||
+      (currentState?.active?.state === 'booted' && currentState?.stream.running === false);
     pollTimer = window.setTimeout(async () => {
-      await pollOnce(true);
+      const needFullRefresh = lastFullRefreshAt === 0 || Date.now() - lastFullRefreshAt >= 10_000;
+      await pollOnce(needFullRefresh);
       schedulePoll();
     }, isBusy ? 1500 : 3000);
   }

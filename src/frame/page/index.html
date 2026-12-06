@@ -9,9 +9,9 @@
         padding: 0;
         width: 100%;
         height: 100%;
-        background: var(--oc-background, #111214);
-        color: var(--oc-foreground, #f4f4f5);
-        font-family: var(--oc-font, system-ui, sans-serif);
+        background: var(--surface-background, var(--oc-bg, Canvas));
+        color: var(--surface-foreground, var(--oc-fg, CanvasText));
+        font-family: var(--font-sans, var(--oc-font, system-ui, sans-serif));
         overflow: hidden;
       }
       .oc-page-shell {
@@ -22,8 +22,10 @@
       }
       .oc-page-bar {
         padding: 8px 12px;
-        border-bottom: 1px solid var(--oc-border, rgba(128, 128, 128, 0.25));
+        border-bottom: 1px solid var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.25)));
         flex: 0 0 auto;
+        max-height: 70dvh;
+        overflow-y: auto;
       }
       .oc-bar-wrap {
         display: flex;
@@ -97,14 +99,15 @@
         align-items: center;
         justify-content: center;
         border-radius: 12px;
-        border: 1px solid var(--oc-border, rgba(128, 128, 128, 0.25));
-        background: var(--oc-card, rgba(255, 255, 255, 0.03));
+        border: 1px solid var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.25)));
+        background: var(--surface-elevated, var(--oc-elevated, transparent));
         overflow: hidden;
         outline: none;
       }
       .oc-tile.is-focused {
-        border-color: var(--oc-primary, #3b82f6);
-        box-shadow: 0 0 0 1px var(--oc-primary, #3b82f6);
+        border-color: var(--primary, var(--oc-primary, currentColor));
+        outline: 1px solid var(--primary, var(--oc-primary, currentColor));
+        outline-offset: -1px;
       }
       .oc-tile-corner {
         position: absolute;
@@ -119,14 +122,14 @@
         top: 10px;
         left: 12px;
         font-size: 12px;
-        opacity: 0.78;
+        color: var(--surface-muted-foreground, var(--oc-muted, inherit));
         pointer-events: none;
         z-index: 5;
       }
       .oc-mini-btn {
-        border: 1px solid var(--oc-border, rgba(128, 128, 128, 0.35));
-        background: var(--oc-background, rgba(0, 0, 0, 0.55));
-        color: var(--oc-foreground, inherit);
+        border: 1px solid var(--oc-sdk-edge, var(--interactive-border, var(--oc-border, rgba(128, 128, 128, 0.35))));
+        background: var(--oc-sdk-raised-bg, var(--surface-background, var(--oc-bg, transparent)));
+        color: var(--surface-foreground, var(--oc-fg, inherit));
         border-radius: 6px;
         width: 24px;
         height: 24px;

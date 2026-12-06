@@ -1,5 +1,3 @@
-import type { BlobRef } from './types.ts';
-
 export const SERVICE_DISCOVERY_FILENAME = 'openchamber-android-simulator-service.json';
 
 export interface ServiceDiscoveryRecord {
@@ -19,8 +17,4 @@ export interface AgentToolResponse {
   readonly ok: boolean;
   readonly data?: unknown;
   readonly error?: string;
-}
-
-export function blobUrl(ref: BlobRef, offset: number): string {
-  return `/blob?id=${encodeURIComponent(ref.id)}&offset=${offset}`;
 }

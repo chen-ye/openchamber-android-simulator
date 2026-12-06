@@ -100,7 +100,30 @@ export function resolveScrcpyServer(): string | null {
   return null;
 }
 
+interface CachedBinaries {
+  readonly key: string;
+  readonly expiresAt: number;
+  readonly value: BinaryPaths;
+}
+
+let cachedBinaries: CachedBinaries | null = null;
+
+export function clearBinariesCache(): void {
+  cachedBinaries = null;
+}
+
 export function resolveBinaries(): BinaryPaths {
+  const key = [
+    process.env.PATH ?? '',
+    process.env.ANDROID_HOME ?? '',
+    process.env.ANDROID_SDK_ROOT ?? '',
+    process.env.SCRCPY_SERVER_PATH ?? '',
+  ].join('|');
+  const now = Date.now();
+  if (cachedBinaries && cachedBinaries.key === key && now < cachedBinaries.expiresAt) {
+    return cachedBinaries.value;
+  }
+
   const sdkRoot = resolveSdkRoot();
   const adb =
     existingFile(sdkRoot ? path.join(sdkRoot, 'platform-tools', 'adb') : null) ??
@@ -110,7 +133,14 @@ export function resolveBinaries(): BinaryPaths {
     findInPath('emulator');
   const ffmpeg = findInPath('ffmpeg');
   const scrcpyServer = resolveScrcpyServer();
-  return { adb, emulator, ffmpeg, scrcpyServer, sdkRoot };
+  const value: BinaryPaths = { adb, emulator, ffmpeg, scrcpyServer, sdkRoot };
+  const allFound = Boolean(adb && emulator && ffmpeg && scrcpyServer);
+  cachedBinaries = {
+    key,
+    expiresAt: now + (allFound ? 30_000 : 3_000),
+    value,
+  };
+  return value;
 }
 
 export function androidToolEnv(sdkRoot: string | null): NodeJS.ProcessEnv {

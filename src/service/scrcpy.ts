@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { statSync } from 'node:fs';
 import net from 'node:net';
 import { execText, resolveBinaries, type BinaryPaths } from '../core/exec.ts';
+import type { StreamCodec } from '../shared/types.ts';
 
 export const SCRCPY_SERVER_VERSION = '5.0.1';
 
@@ -212,26 +212,157 @@ export class ScrcpyVideoParser {
   }
 }
 
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+
+export const CODEC_ID_H264 = 0x68323634;
+export const CODEC_ID_HEVC = 0x68323635;
+export const H264_AUD = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x09, 0xf0]);
+export const HEVC_AUD = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50]);
+export const MAX_FFMPEG_STDIN_BYTES = 2 * 1024 * 1024;
+
+export function codecAudFor(codecId: number): Buffer | null {
+  if (codecId === CODEC_ID_H264) return H264_AUD;
+  if (codecId === CODEC_ID_HEVC) return HEVC_AUD;
+  return null;
+}
+
+/**
+ * Parses an RFC 6381 `avc1.PPCCLL` codec string from an H.264 Annex-B buffer
+ * (supporting both 3-byte `00 00 01` and 4-byte `00 00 00 01` start codes and
+ * RBSP `00 00 03` emulation-prevention unescaping).
+ */
+export function parseAvcCodecFromAnnexB(buf: Buffer): string | null {
+  const startPositions: Array<{ offset: number; scLen: number }> = [];
+  for (let i = 0; i + 3 <= buf.length; i += 1) {
+    if (buf[i] === 0 && buf[i + 1] === 0) {
+      if (buf[i + 2] === 1) {
+        startPositions.push({ offset: i, scLen: 3 });
+        i += 2;
+      } else if (i + 3 < buf.length && buf[i + 2] === 0 && buf[i + 3] === 1) {
+        startPositions.push({ offset: i, scLen: 4 });
+        i += 3;
+      }
+    }
+  }
+  for (let idx = 0; idx < startPositions.length; idx += 1) {
+    const cur = startPositions[idx]!;
+    const nalStart = cur.offset + cur.scLen;
+    const nalEnd = idx + 1 < startPositions.length ? startPositions[idx + 1]!.offset : buf.length;
+    if (nalStart >= nalEnd) continue;
+    if ((buf[nalStart]! & 0x1f) !== 7) continue;
+
+    // RBSP-unescape the first 3 bytes following the SPS NAL header byte
+    const spsBytes: number[] = [];
+    let zeros = 0;
+    for (let j = nalStart + 1; j < nalEnd && spsBytes.length < 3; j += 1) {
+      const b = buf[j]!;
+      if (zeros >= 2 && b === 3) {
+        zeros = 0;
+        continue;
+      }
+      spsBytes.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    if (spsBytes.length < 3) return null;
+    const hex = (n: number) => n.toString(16).padStart(2, '0');
+    return `avc1.${hex(spsBytes[0]!)}${hex(spsBytes[1]!)}${hex(spsBytes[2]!)}`;
+  }
+  return null;
+}
+
 export class JpegFrameSplitter {
   private buf: Buffer = Buffer.alloc(0);
+  private searchFrom = 2;
 
   push(chunk: Buffer): Buffer[] {
     this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
     const frames: Buffer[] = [];
     while (true) {
-      const soi = this.buf.indexOf(Buffer.from([0xff, 0xd8]));
-      if (soi === -1) {
-        if (this.buf.length > 1) this.buf = this.buf.subarray(this.buf.length - 1);
+      if (this.searchFrom === 2) {
+        const soi = this.buf.indexOf(JPEG_SOI);
+        if (soi === -1) {
+          if (this.buf.length > 1) this.buf = this.buf.subarray(this.buf.length - 1);
+          break;
+        }
+        if (soi > 0) this.buf = this.buf.subarray(soi);
+      }
+      if (this.buf.length < 4) break;
+      const eoi = this.buf.indexOf(JPEG_EOI, this.searchFrom);
+      if (eoi === -1) {
+        this.searchFrom = Math.max(2, this.buf.length - 1);
         break;
       }
-      if (soi > 0) this.buf = this.buf.subarray(soi);
-      const eoi = this.buf.indexOf(Buffer.from([0xff, 0xd9]), 2);
-      if (eoi === -1) break;
       const frame = Buffer.from(this.buf.subarray(0, eoi + 2));
       this.buf = this.buf.subarray(eoi + 2);
+      this.searchFrom = 2;
       frames.push(frame);
     }
     return frames;
+  }
+}
+
+export interface StdinWritableLike {
+  readonly writableLength: number;
+  write(chunk: Buffer): boolean;
+}
+
+export class FfmpegPacketFeeder {
+  private needKeyframe = true;
+  private sentConfigForDecoder = false;
+  private configHeader: Buffer | null = null;
+
+  resetForDecoder(
+    configHeader: Buffer | null,
+    waitForKeyframe = true,
+    alreadySentConfig = false,
+  ): void {
+    this.needKeyframe = waitForKeyframe;
+    this.sentConfigForDecoder = alreadySentConfig;
+    this.configHeader = configHeader;
+  }
+
+  requireKeyframe(): void {
+    this.needKeyframe = true;
+  }
+
+  setConfigHeader(payload: Buffer): void {
+    this.configHeader = payload;
+  }
+
+  feed(
+    stdin: StdinWritableLike,
+    pkt: Extract<ScrcpyVideoPacket, { kind: 'frame' }>,
+    codecId: number,
+  ): boolean {
+    if (pkt.config) {
+      this.configHeader = pkt.payload;
+      this.sentConfigForDecoder = true;
+      stdin.write(pkt.payload);
+      return true;
+    }
+
+    if (stdin.writableLength > MAX_FFMPEG_STDIN_BYTES) {
+      this.needKeyframe = true;
+      this.sentConfigForDecoder = false;
+      return false;
+    }
+
+    if (this.needKeyframe) {
+      if (!pkt.keyframe) return false;
+      this.needKeyframe = false;
+    }
+    if (!this.sentConfigForDecoder && this.configHeader) {
+      stdin.write(this.configHeader);
+      this.sentConfigForDecoder = true;
+    }
+
+    stdin.write(pkt.payload);
+    const aud = codecAudFor(codecId);
+    if (aud) {
+      stdin.write(aud);
+    }
+    return true;
   }
 }
 
@@ -251,85 +382,196 @@ async function allocateFreePort(): Promise<number> {
   });
 }
 
+const SOCKET_RETRY_DELAYS_MS = [15, 25, 40, 60, 80] as const;
+
 async function connectVideoSocketWithDummyRetry(
   port: number,
   timeoutMs: number,
+  shouldAbort?: () => boolean,
 ): Promise<{ sock: net.Socket; initialChunk: Buffer }> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: Error | null = null;
-  while (Date.now() < deadline) {
+  let attempt = 0;
+  while (Date.now() < deadline && !shouldAbort?.()) {
     try {
+      const remaining = Math.max(1, deadline - Date.now());
       const result = await new Promise<{ sock: net.Socket; initialChunk: Buffer }>(
         (resolve, reject) => {
           const s = net.createConnection({ host: '127.0.0.1', port });
           let settled = false;
+          const cleanup = () => {
+            clearTimeout(attemptTimer);
+            if (abortCheckTimer) clearInterval(abortCheckTimer);
+            s.off('error', finishErr);
+            s.off('close', onClose);
+            s.off('data', onData);
+          };
           const finishErr = (err: Error) => {
             if (settled) return;
             settled = true;
+            cleanup();
             s.destroy();
             reject(err);
           };
-          s.once('error', finishErr);
-          s.once('close', () => {
+          const onClose = () => {
             finishErr(new Error('adb forward closed before scrcpy-server dummy byte'));
-          });
-          s.once('data', (chunk: Buffer) => {
+          };
+          const onData = (chunk: Buffer) => {
             if (settled) return;
             settled = true;
-            s.off('error', finishErr);
+            cleanup();
             s.setNoDelay(true);
             resolve({ sock: s, initialChunk: chunk });
-          });
+          };
+          const attemptTimer = setTimeout(() => {
+            finishErr(new Error(`Timed out waiting for scrcpy video socket on port ${port}`));
+          }, remaining);
+          const abortCheckTimer = shouldAbort
+            ? setInterval(() => {
+                if (shouldAbort()) {
+                  finishErr(new Error(`Aborted waiting for scrcpy video socket on port ${port}`));
+                }
+              }, 25)
+            : null;
+          abortCheckTimer?.unref();
+          s.once('error', finishErr);
+          s.once('close', onClose);
+          s.once('data', onData);
         },
       );
       return result;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
-      await new Promise((r) => setTimeout(r, 90));
+      if (shouldAbort?.()) break;
+      const delay = SOCKET_RETRY_DELAYS_MS[Math.min(attempt, SOCKET_RETRY_DELAYS_MS.length - 1)]!;
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, delay));
     }
   }
   throw lastErr ?? new Error(`Timed out waiting for scrcpy video socket on port ${port}`);
 }
 
-async function connectSocketWithRetry(port: number, timeoutMs: number): Promise<net.Socket> {
+async function connectSocketWithRetry(
+  port: number,
+  timeoutMs: number,
+  shouldAbort?: () => boolean,
+): Promise<net.Socket> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: Error | null = null;
-  while (Date.now() < deadline) {
+  let attempt = 0;
+  while (Date.now() < deadline && !shouldAbort?.()) {
     try {
+      const remaining = Math.max(1, deadline - Date.now());
       const sock = await new Promise<net.Socket>((resolve, reject) => {
         const s = net.createConnection({ host: '127.0.0.1', port });
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(attemptTimer);
+          if (abortCheckTimer) clearInterval(abortCheckTimer);
+          s.off('error', onErr);
+          s.off('close', onClose);
+          s.off('connect', onConnect);
+        };
         const onErr = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           s.destroy();
           reject(err);
         };
-        s.once('error', onErr);
-        s.once('connect', () => {
-          s.off('error', onErr);
+        const onClose = () => {
+          onErr(new Error(`adb forward closed while connecting to port ${port}`));
+        };
+        const onConnect = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           s.setNoDelay(true);
           resolve(s);
-        });
+        };
+        const attemptTimer = setTimeout(() => {
+          onErr(new Error(`Timed out connecting to scrcpy forward port ${port}`));
+        }, remaining);
+        const abortCheckTimer = shouldAbort
+          ? setInterval(() => {
+              if (shouldAbort()) {
+                onErr(new Error(`Aborted connecting to scrcpy forward port ${port}`));
+              }
+            }, 25)
+          : null;
+        abortCheckTimer?.unref();
+        s.once('error', onErr);
+        s.once('close', onClose);
+        s.once('connect', onConnect);
       });
       return sock;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
-      await new Promise((r) => setTimeout(r, 80));
+      if (shouldAbort?.()) break;
+      const delay = SOCKET_RETRY_DELAYS_MS[Math.min(attempt, SOCKET_RETRY_DELAYS_MS.length - 1)]!;
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, delay));
     }
   }
   throw lastErr ?? new Error(`Timed out connecting to scrcpy forward port ${port}`);
 }
 
-const pushedServerSizeCache = new Map<string, number>();
-
 export interface ScrcpyClientCallbacks {
   readonly onFrame: (frame: { jpeg: Buffer; width: number; height: number }) => void;
+  readonly onSession?: (info: { width: number; height: number; codecId: number }) => void;
+  readonly onVideoPacket?: (pkt: {
+    config: boolean;
+    keyframe: boolean;
+    pts: bigint;
+    payload: Buffer;
+    codecId: number;
+    width: number;
+    height: number;
+  }) => void;
   readonly onClipboard?: (text: string) => void;
   readonly onError?: (err: Error) => void;
   readonly onClose?: () => void;
 }
 
+export type SpawnPipesFn = (
+  command: string,
+  args: readonly string[],
+  options: { readonly stdio: ['pipe', 'pipe', 'pipe'] },
+) => ChildProcessWithoutNullStreams;
+
+export interface ScrcpySessionDeps {
+  readonly execText?: typeof execText;
+  readonly spawn?: SpawnPipesFn;
+}
+
+export interface ScrcpySessionOptions {
+  readonly maxSize: number;
+  readonly maxFps?: number;
+  readonly bitRate?: number;
+  readonly jpegQ?: number;
+  readonly codec?: StreamCodec;
+  readonly codecOptions?: string;
+  readonly lazyFfmpeg?: boolean;
+  readonly skipPush?: boolean;
+  readonly onJarPushed?: () => void;
+  readonly onJarInvalidated?: () => void;
+  readonly deps?: ScrcpySessionDeps;
+}
+
 export class ScrcpySession {
   readonly serial: string;
   readonly maxSize: number;
+  readonly maxFps: number;
+  readonly bitRate: number;
+  private jpegQ: number;
+  readonly codec: StreamCodec;
+  readonly codecOptions?: string;
+  readonly lazyFfmpeg: boolean;
+  readonly skipPush: boolean;
+  private readonly onJarPushed?: () => void;
+  private readonly onJarInvalidated?: () => void;
+  private readonly execTextFn: typeof execText;
+  private readonly spawnFn: SpawnPipesFn;
   private readonly bins: BinaryPaths;
   private readonly callbacks: ScrcpyClientCallbacks;
   private serverProc: ChildProcessWithoutNullStreams | null = null;
@@ -344,15 +586,31 @@ export class ScrcpySession {
   private clipboardWaiters: Array<(text: string) => void> = [];
   private latestClipboard: string | null = null;
   private configHeader: Buffer | null = null;
+  private codecId = CODEC_ID_H264;
+  private readonly packetFeeder = new FfmpegPacketFeeder();
+  private stopPromise: Promise<void> | null = null;
+  private forwardCleanupPromise: Promise<void> | null = null;
 
   constructor(
     serial: string,
-    maxSize: number,
+    maxSizeOrOpts: number | ScrcpySessionOptions,
     callbacks: ScrcpyClientCallbacks,
     bins: BinaryPaths = resolveBinaries(),
   ) {
     this.serial = serial;
-    this.maxSize = maxSize;
+    const opts = typeof maxSizeOrOpts === 'number' ? { maxSize: maxSizeOrOpts } : maxSizeOrOpts;
+    this.maxSize = opts.maxSize;
+    this.maxFps = opts.maxFps ?? 30;
+    this.bitRate = opts.bitRate ?? 4_000_000;
+    this.jpegQ = opts.jpegQ ?? 5;
+    this.codec = opts.codec ?? 'h264';
+    this.codecOptions = opts.codecOptions;
+    this.lazyFfmpeg = opts.lazyFfmpeg ?? false;
+    this.skipPush = opts.skipPush ?? false;
+    this.onJarPushed = opts.onJarPushed;
+    this.onJarInvalidated = opts.onJarInvalidated;
+    this.execTextFn = opts.deps?.execText ?? execText;
+    this.spawnFn = opts.deps?.spawn ?? spawn;
     this.callbacks = callbacks;
     this.bins = bins;
   }
@@ -361,36 +619,55 @@ export class ScrcpySession {
     return { width: this.streamWidth, height: this.streamHeight };
   }
 
-  async start(): Promise<void> {
-    if (!this.bins.adb || !this.bins.scrcpyServer || !this.bins.ffmpeg) {
-      throw new Error('adb, scrcpy-server, and ffmpeg are all required for scrcpy streaming.');
-    }
+  currentCodecId(): number {
+    return this.codecId;
+  }
 
-    const serverSize = statSync(this.bins.scrcpyServer).size;
-    if (pushedServerSizeCache.get(this.serial) !== serverSize) {
-      const pushRes = await execText(
-        this.bins.adb,
-        ['-s', this.serial, 'push', this.bins.scrcpyServer, '/data/local/tmp/scrcpy-server.jar'],
-        { timeoutMs: 15_000 },
-      );
-      if (pushRes.code !== 0) {
-        throw new Error(pushRes.stderr.trim() || 'Failed to push scrcpy-server.jar');
-      }
-      pushedServerSizeCache.set(this.serial, serverSize);
-    }
+  getJpegQ(): number {
+    return this.jpegQ;
+  }
 
+  private async pushServerJar(): Promise<void> {
+    if (!this.bins.adb || !this.bins.scrcpyServer) {
+      throw new Error('adb and scrcpy-server are required for scrcpy streaming.');
+    }
+    const pushRes = await this.execTextFn(
+      this.bins.adb,
+      ['-s', this.serial, 'push', this.bins.scrcpyServer, '/data/local/tmp/scrcpy-server.jar'],
+      { timeoutMs: 15_000 },
+    );
+    if (pushRes.code !== 0) {
+      throw new Error(pushRes.stderr.trim() || 'Failed to push scrcpy-server.jar');
+    }
+    if (!this.closed) {
+      this.onJarPushed?.();
+    }
+  }
+
+  private async launchAndConnect(): Promise<void> {
+    if (!this.bins.adb) {
+      throw new Error('adb is required for scrcpy streaming.');
+    }
     const scid = Math.floor(Math.random() * 0x7fffffff);
     const scidHex = scid.toString(16).padStart(8, '0');
     const port = await allocateFreePort();
-    this.localPort = port;
+    if (this.closed) return;
 
-    const fwdRes = await execText(
+    const fwdRes = await this.execTextFn(
       this.bins.adb,
       ['-s', this.serial, 'forward', `tcp:${port}`, `localabstract:scrcpy_${scidHex}`],
       { timeoutMs: 5000 },
     );
     if (fwdRes.code !== 0) {
       throw new Error(fwdRes.stderr.trim() || 'adb forward failed');
+    }
+    this.localPort = port;
+    if (this.closed) {
+      await this.execTextFn(this.bins.adb, ['-s', this.serial, 'forward', '--remove', `tcp:${port}`], {
+        timeoutMs: 2000,
+      }).catch(() => undefined);
+      this.localPort = 0;
+      return;
     }
 
     const serverArgs = [
@@ -407,65 +684,236 @@ export class ScrcpySession {
       'video=true',
       'audio=false',
       'control=true',
-      'video_codec=h264',
+      `video_codec=${this.codec}`,
       `max_size=${this.maxSize}`,
-      'max_fps=30',
-      'video_bit_rate=4000000',
+      `max_fps=${this.maxFps}`,
+      `video_bit_rate=${this.bitRate}`,
+      ...(this.codecOptions ? [`video_codec_options=${this.codecOptions}`] : []),
       'send_dummy_byte=true',
       'send_device_meta=true',
       'send_stream_meta=true',
       'send_frame_meta=true',
-      'stay_awake=true',
+      'stay_awake=false',
       'power_on=false',
-      'cleanup=true',
+      'cleanup=false',
     ];
 
-    const proc = spawn(this.bins.adb, serverArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = this.spawnFn(this.bins.adb, serverArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
     this.serverProc = proc;
-    let stderrTail = '';
-    proc.stderr.on('data', (d: Buffer) => {
-      stderrTail = (stderrTail + d.toString('utf8')).slice(-1000);
-    });
-    proc.on('exit', (code) => {
-      if (!this.closed) {
+    let outputTail = '';
+    let connected = false;
+    let exitedEarly = false;
+    let exitCodeEarly: number | null = null;
+    let spawnError: Error | null = null;
+
+    const appendOutput = (d: Buffer) => {
+      outputTail = (outputTail + d.toString('utf8')).slice(-1000);
+    };
+    proc.stdout.on('data', appendOutput);
+    proc.stderr.on('data', appendOutput);
+    const onProcError = (err: Error) => {
+      if (!connected) {
+        spawnError = err;
+        exitedEarly = true;
+        return;
+      }
+      if (!this.closed && this.serverProc === proc) {
+        this.callbacks.onError?.(err);
+        void this.stop();
+      }
+    };
+    const onProcExit = (code: number | null) => {
+      if (!connected) {
+        exitCodeEarly = code;
+        exitedEarly = true;
+        return;
+      }
+      if (!this.closed && this.serverProc === proc) {
         this.callbacks.onError?.(
-          new Error(stderrTail.trim() || `scrcpy-server exited (${code ?? 'signal'})`),
+          new Error(outputTail.trim() || `scrcpy-server exited (${code ?? 'signal'})`),
         );
         void this.stop();
       }
-    });
+    };
+    proc.on('error', onProcError);
+    proc.on('exit', onProcExit);
 
-    // Wait for LocalServerSocket + dummy byte (retries automatically if adb forward closes early)
-    const { sock: videoSock, initialChunk } = await connectVideoSocketWithDummyRetry(port, 6000);
-    if (this.closed) {
-      videoSock.destroy();
-      return;
-    }
-    this.videoSock = videoSock;
+    let videoSock: net.Socket | null = null;
+    let controlSock: net.Socket | null = null;
+    try {
+      const videoRes = await connectVideoSocketWithDummyRetry(
+        port,
+        6000,
+        () => this.closed || exitedEarly,
+      );
+      videoSock = videoRes.sock;
+      if (this.closed) {
+        videoSock.destroy();
+        return;
+      }
+      if (exitedEarly) {
+        throw (
+          spawnError ??
+          new Error(outputTail.trim() || `scrcpy-server exited (${exitCodeEarly ?? 'signal'})`)
+        );
+      }
 
-    const controlSock = await connectSocketWithRetry(port, 3000);
-    if (this.closed) {
-      controlSock.destroy();
-      return;
+      controlSock = await connectSocketWithRetry(port, 3000, () => this.closed || exitedEarly);
+      if (this.closed) {
+        videoSock.destroy();
+        controlSock.destroy();
+        return;
+      }
+      if (exitedEarly) {
+        throw (
+          spawnError ??
+          new Error(outputTail.trim() || `scrcpy-server exited (${exitCodeEarly ?? 'signal'})`)
+        );
+      }
+
+      connected = true;
+      this.videoSock = videoSock;
+      this.controlSock = controlSock;
+      this.wireControlReader(controlSock);
+      this.wireVideoReader(videoSock, videoRes.initialChunk);
+    } catch (err) {
+      proc.off('error', onProcError);
+      proc.off('exit', onProcExit);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore already-exited server process
+        }
+      }
+      if (this.serverProc === proc) {
+        this.serverProc = null;
+      }
+      if (videoSock && !videoSock.destroyed) videoSock.destroy();
+      if (controlSock && !controlSock.destroyed) controlSock.destroy();
+      if (this.localPort === port && this.bins.adb) {
+        this.localPort = 0;
+        void this.execTextFn(
+          this.bins.adb,
+          ['-s', this.serial, 'forward', '--remove', `tcp:${port}`],
+          { timeoutMs: 2000 },
+        ).catch(() => undefined);
+      }
+      if (exitedEarly) {
+        throw (
+          spawnError ??
+          new Error(outputTail.trim() || `scrcpy-server exited (${exitCodeEarly ?? 'signal'})`)
+        );
+      }
+      throw err;
     }
-    this.controlSock = controlSock;
-    this.wireControlReader(controlSock);
-    this.wireVideoReader(videoSock, initialChunk);
   }
 
-  private restartDecoder(width: number, height: number): ChildProcessWithoutNullStreams | null {
-    if (this.ffmpegProc) {
+  async start(): Promise<void> {
+    if (!this.bins.adb || !this.bins.scrcpyServer) {
+      throw new Error('adb and scrcpy-server are required for scrcpy streaming.');
+    }
+    if (!this.lazyFfmpeg && !this.bins.ffmpeg) {
+      throw new Error('ffmpeg is required for non-lazy scrcpy JPEG decoding.');
+    }
+
+    if (!this.skipPush) {
+      await this.pushServerJar();
+      if (this.closed) return;
+      await this.launchAndConnect();
+      return;
+    }
+
+    try {
+      await this.launchAndConnect();
+    } catch {
+      if (this.closed) return;
+      this.onJarInvalidated?.();
+      await this.pushServerJar();
+      if (this.closed) return;
+      await this.launchAndConnect();
+    }
+  }
+
+  private startDecoderWithReplay(
+    replayPackets?: readonly { readonly raw: Buffer; readonly keyframe: boolean }[],
+    options?: { readonly overflowed?: boolean },
+  ): boolean {
+    const hasReplay = Boolean(replayPackets && replayPackets.length > 0);
+    const proc = this.restartDecoder(this.streamWidth, this.streamHeight, {
+      waitForKeyframe: !hasReplay,
+      alreadySentConfig: hasReplay,
+    });
+    if (!proc) return false;
+    if (hasReplay && replayPackets) {
+      for (const rp of replayPackets) {
+        this.packetFeeder.feed(
+          proc.stdin,
+          { kind: 'frame', config: false, keyframe: rp.keyframe, pts: 0n, payload: rp.raw },
+          this.codecId,
+        );
+      }
+      if (options?.overflowed) {
+        this.packetFeeder.requireKeyframe();
+      }
+    }
+    return true;
+  }
+
+  ensureDecoder(
+    replayPackets?: readonly { readonly raw: Buffer; readonly keyframe: boolean }[],
+    options?: { readonly overflowed?: boolean },
+  ): boolean {
+    if (this.closed || !this.bins.ffmpeg || this.streamWidth <= 0 || this.streamHeight <= 0) {
+      return false;
+    }
+    if (this.ffmpegProc) return true;
+    return this.startDecoderWithReplay(replayPackets, options);
+  }
+
+  setJpegQuality(
+    jpegQ: number,
+    replayPackets?: readonly { readonly raw: Buffer; readonly keyframe: boolean }[],
+    options?: { readonly overflowed?: boolean },
+  ): boolean {
+    this.jpegQ = jpegQ;
+    if (
+      this.closed ||
+      !this.bins.ffmpeg ||
+      this.streamWidth <= 0 ||
+      this.streamHeight <= 0 ||
+      this.ffmpegProc === null
+    ) {
+      return false;
+    }
+    return this.startDecoderWithReplay(replayPackets, options);
+  }
+
+  stopDecoder(): void {
+    const proc = this.ffmpegProc;
+    this.ffmpegProc = null;
+    if (proc) {
       try {
-        this.ffmpegProc.stdin.end();
-        this.ffmpegProc.kill('SIGKILL');
+        proc.stdin.end();
+        proc.kill('SIGKILL');
       } catch {
         // ignore
       }
-      this.ffmpegProc = null;
     }
+  }
+
+  private restartDecoder(
+    width: number,
+    height: number,
+    feederOpts?: { readonly waitForKeyframe?: boolean; readonly alreadySentConfig?: boolean },
+  ): ChildProcessWithoutNullStreams | null {
+    this.stopDecoder();
     if (this.closed || !this.bins.ffmpeg) return null;
 
-    const proc = spawn(
+    const decW = width;
+    const decH = height;
+    const inputFormat = this.codecId === CODEC_ID_HEVC || this.codec === 'h265' ? 'hevc' : 'h264';
+    const proc = this.spawnFn(
       this.bins.ffmpeg,
       [
         '-v',
@@ -479,9 +927,13 @@ export class ScrcpySession {
         '-threads',
         '1',
         '-f',
-        'h264',
+        inputFormat,
         '-i',
         'pipe:0',
+        '-threads',
+        '1',
+        '-thread_type',
+        'slice',
         '-strict',
         'unofficial',
         '-f',
@@ -489,7 +941,7 @@ export class ScrcpySession {
         '-vcodec',
         'mjpeg',
         '-q:v',
-        '5',
+        String(this.jpegQ),
         '-flush_packets',
         '1',
         'pipe:1',
@@ -497,15 +949,25 @@ export class ScrcpySession {
       { stdio: ['pipe', 'pipe', 'pipe'] },
     );
     this.ffmpegProc = proc;
+    this.packetFeeder.resetForDecoder(
+      this.configHeader,
+      feederOpts?.waitForKeyframe ?? true,
+      feederOpts?.alreadySentConfig ?? false,
+    );
 
     const splitter = new JpegFrameSplitter();
+    let stderrTail = '';
+    proc.stderr.on('data', (d: Buffer) => {
+      stderrTail = (stderrTail + d.toString('utf8')).slice(-1000);
+    });
     proc.stdout.on('data', (chunk: Buffer) => {
+      if (this.closed || this.ffmpegProc !== proc) return;
       for (const jpeg of splitter.push(chunk)) {
-        if (this.closed) return;
+        if (this.closed || this.ffmpegProc !== proc) return;
         this.callbacks.onFrame({
           jpeg,
-          width: this.streamWidth || width,
-          height: this.streamHeight || height,
+          width: decW,
+          height: decH,
         });
       }
     });
@@ -513,7 +975,19 @@ export class ScrcpySession {
       // ignore EPIPE on restart/stop
     });
     proc.on('error', (err) => {
-      if (!this.closed) this.callbacks.onError?.(err);
+      if (this.ffmpegProc === proc) {
+        this.ffmpegProc = null;
+        if (!this.closed) this.callbacks.onError?.(err);
+      }
+    });
+    proc.on('exit', (code, signal) => {
+      if (this.ffmpegProc !== proc) return;
+      this.ffmpegProc = null;
+      if (!this.closed && code !== 0) {
+        this.callbacks.onError?.(
+          new Error(stderrTail.trim() || `ffmpeg exited (${code ?? signal ?? 'unknown'})`),
+        );
+      }
     });
     return proc;
   }
@@ -524,27 +998,48 @@ export class ScrcpySession {
       if (this.closed) return;
       try {
         const packets = parser.push(chunk);
+        const parsedCodecId = parser.info().codecId;
+        if (parsedCodecId) {
+          this.codecId = parsedCodecId;
+        }
         for (const pkt of packets) {
           if (pkt.kind === 'session') {
             const changed = pkt.width !== this.streamWidth || pkt.height !== this.streamHeight;
+            const hadDecoder = this.ffmpegProc !== null;
             this.streamWidth = pkt.width;
             this.streamHeight = pkt.height;
-            if (changed || !this.ffmpegProc) {
+            if (changed) {
               this.configHeader = null;
+            }
+            if ((hadDecoder && changed) || (!this.lazyFfmpeg && (!hadDecoder || changed))) {
               this.restartDecoder(pkt.width, pkt.height);
             }
+            this.callbacks.onSession?.({
+              width: pkt.width,
+              height: pkt.height,
+              codecId: this.codecId,
+            });
           } else {
             if (pkt.config) {
               this.configHeader = pkt.payload;
+              this.packetFeeder.setConfigHeader(pkt.payload);
             }
+            this.callbacks.onVideoPacket?.({
+              config: pkt.config,
+              keyframe: pkt.keyframe,
+              pts: pkt.pts,
+              payload: pkt.payload,
+              codecId: this.codecId,
+              width: this.streamWidth,
+              height: this.streamHeight,
+            });
             let dec = this.ffmpegProc;
-            if (!dec && this.streamWidth > 0 && this.streamHeight > 0) {
+            if (!dec && !this.lazyFfmpeg && this.streamWidth > 0 && this.streamHeight > 0) {
               dec = this.restartDecoder(this.streamWidth, this.streamHeight);
-              if (!pkt.config && this.configHeader && dec) {
-                dec.stdin.write(this.configHeader);
-              }
             }
-            dec?.stdin.write(pkt.payload);
+            if (dec) {
+              this.packetFeeder.feed(dec.stdin, pkt, this.codecId);
+            }
           }
         }
       } catch (err) {
@@ -632,10 +1127,18 @@ export class ScrcpySession {
     });
   }
 
-  async stop(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+  stop(options?: { readonly waitForForwardCleanup?: boolean }): Promise<void> {
+    if (!this.stopPromise) {
+      this.closed = true;
+      this.stopPromise = this.stopInternal(options);
+    }
+    if (options?.waitForForwardCleanup !== false) {
+      return this.stopPromise.then(() => this.forwardCleanupPromise ?? undefined);
+    }
+    return this.stopPromise;
+  }
 
+  private async stopInternal(options?: { readonly waitForForwardCleanup?: boolean }): Promise<void> {
     try {
       this.videoSock?.destroy();
     } catch {
@@ -646,22 +1149,39 @@ export class ScrcpySession {
     } catch {
       // ignore
     }
-    try {
-      this.ffmpegProc?.stdin.end();
-      this.ffmpegProc?.kill('SIGKILL');
-    } catch {
-      // ignore
-    }
-    try {
-      this.serverProc?.kill('SIGKILL');
-    } catch {
-      // ignore
+    this.stopDecoder();
+
+    const proc = this.serverProc;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 400);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     }
 
     if (this.localPort > 0 && this.bins.adb) {
-      await execText(this.bins.adb, ['-s', this.serial, 'forward', '--remove', `tcp:${this.localPort}`], {
-        timeoutMs: 2000,
-      }).catch(() => undefined);
+      const cleanup = this.execTextFn(
+        this.bins.adb,
+        ['-s', this.serial, 'forward', '--remove', `tcp:${this.localPort}`],
+        { timeoutMs: 2000 },
+      ).then(
+        () => undefined,
+        () => undefined,
+      );
+      this.forwardCleanupPromise = cleanup;
+      if (options?.waitForForwardCleanup !== false) {
+        await cleanup;
+      }
     }
 
     this.callbacks.onClose?.();
