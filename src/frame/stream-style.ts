@@ -4,7 +4,8 @@ export const STREAM_UI_CSS = `
 .oc-slot-stream {
   flex: 0 0 auto;
 }
-.oc-icon-btn {
+.oc-sdk.oc-sdk-btn.oc-icon-btn,
+.oc-sdk.oc-sdk-btn.oc-icon-btn[data-size="xs"] {
   gap: calc(5rem / 14);
 }
 .oc-icon-btn-svg {
@@ -13,6 +14,7 @@ export const STREAM_UI_CSS = `
   transition: opacity 150ms ease-out;
 }
 .oc-icon-btn:hover:not(:disabled) .oc-icon-btn-svg,
+.oc-icon-btn:focus-visible .oc-icon-btn-svg,
 .oc-icon-btn[data-variant="secondary"] .oc-icon-btn-svg,
 .oc-icon-btn[aria-pressed="true"] .oc-icon-btn-svg {
   opacity: 1;

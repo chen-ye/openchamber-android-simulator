@@ -88,7 +88,6 @@ interface IconButtonProps {
   readonly variant?: ButtonVariant;
   readonly size?: ButtonSize;
   readonly disabled?: boolean;
-  readonly loading?: boolean;
   readonly pressed?: boolean;
   readonly title?: string;
   readonly onClick: () => void;
@@ -110,9 +109,7 @@ function mountIconButton(root: Element, initial: IconButtonProps): Handle<IconBu
   const paint = () => {
     node.dataset.variant = props.variant ?? 'outline';
     node.dataset.size = props.size ?? 'xs';
-    node.disabled = Boolean(props.disabled) || Boolean(props.loading);
-    node.dataset.loading = props.loading ? 'true' : 'false';
-    node.setAttribute('aria-busy', props.loading ? 'true' : 'false');
+    node.disabled = Boolean(props.disabled);
     if (props.pressed === undefined) {
       node.removeAttribute('aria-pressed');
     } else {
@@ -139,7 +136,7 @@ function mountIconButton(root: Element, initial: IconButtonProps): Handle<IconBu
   };
 
   const onClick = () => {
-    if (props.disabled || props.loading) return;
+    if (props.disabled) return;
     props.onClick();
   };
 
@@ -634,8 +631,9 @@ export function createToolbar(
     ? mountIconButton(frameBox, {
         label: 'Frame',
         icon: 'frame',
-        variant: 'outline',
+        variant: 'secondary',
         size: 'xs',
+        pressed: true,
         title: 'Toggle device frame',
         onClick: () => {
           const next = !(latest?.framed ?? true);
