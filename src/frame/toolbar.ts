@@ -1,4 +1,12 @@
-import { mountBadge, mountButton, mountSelect, mountTextField } from '@openchamber/sdk/ui';
+import {
+  mountBadge,
+  mountButton,
+  mountSelect,
+  mountTextField,
+  type ButtonSize,
+  type ButtonVariant,
+  type Handle,
+} from '@openchamber/sdk/ui';
 import {
   addSavedTcpTarget,
   canStopOrDisconnectDevice,
@@ -39,6 +47,116 @@ const SLIDERS_PATH =
   'M3 5h5V3.5h3V5h10v2H11v1.5H8V7H3V5zm0 6h11V9.5h3V11h4v2h-4v1.5h-3V13H3v-2zm0 6h3v-1.5h3V17h12v2H9v1.5H6V19H3v-2z';
 const CLOSE_PATH =
   'M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z';
+
+// Remixicon 4.9.1 line icon paths (matching @openchamber/sdk/dist/ui/icons.js)
+type HardwareIconName =
+  | 'back'
+  | 'home'
+  | 'recents'
+  | 'rotate'
+  | 'moon'
+  | 'sun'
+  | 'power'
+  | 'frame';
+
+const HARDWARE_ICON_PATHS: Record<HardwareIconName, string> = {
+  // Arrows/arrow-left-s-line
+  back: 'M10.8284 12.0007L15.7782 16.9504L14.364 18.3646L8 12.0007L14.364 5.63672L15.7782 7.05093L10.8284 12.0007Z',
+  // Buildings/home-5-line
+  home: 'M13 19H19V9.97815L12 4.53371L5 9.97815V19H11V13H13V19ZM21 20C21 20.5523 20.5523 21 20 21H4C3.44772 21 3 20.5523 3 20V9.48907C3 9.18048 3.14247 8.88917 3.38606 8.69972L11.3861 2.47749C11.7472 2.19663 12.2528 2.19663 12.6139 2.47749L20.6139 8.69972C20.8575 8.88917 21 9.18048 21 9.48907V20Z',
+  // System/checkbox-blank-line
+  recents:
+    'M4 3H20C20.5523 3 21 3.44772 21 4V20C21 20.5523 20.5523 21 20 21H4C3.44772 21 3 20.5523 3 20V4C3 3.44772 3.44772 3 4 3ZM5 5V19H19V5H5Z',
+  // Design/clockwise-line
+  rotate:
+    'M20 10.5858L21.8284 8.75736L23.2426 10.1716L19 14.4142L14.7574 10.1716L16.1716 8.75736L18 10.5858V8C18 6.34315 16.6569 5 15 5H11V3H15C17.7614 3 20 5.23858 20 8V10.5858ZM13 9C13.5523 9 14 9.44772 14 10V20C14 20.5523 13.5523 21 13 21H3C2.44772 21 2 20.5523 2 20V10C2 9.44772 2.44772 9 3 9H13ZM12 11H4V19H12V11Z',
+  // Weather/moon-line
+  moon: 'M10 7C10 10.866 13.134 14 17 14C18.9584 14 20.729 13.1957 21.9995 11.8995C22 11.933 22 11.9665 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C12.0335 2 12.067 2 12.1005 2.00049C10.8043 3.27098 10 5.04157 10 7ZM4 12C4 16.4183 7.58172 20 12 20C15.0583 20 17.7158 18.2839 19.062 15.7621C18.3945 15.9187 17.7035 16 17 16C12.0294 16 8 11.9706 8 7C8 6.29648 8.08133 5.60547 8.2379 4.938C5.71611 6.28423 4 8.9417 4 12Z',
+  // Weather/sun-line
+  sun: 'M12 18C8.68629 18 6 15.3137 6 12C6 8.68629 8.68629 6 12 6C15.3137 6 18 8.68629 18 12C18 15.3137 15.3137 18 12 18ZM12 16C14.2091 16 16 14.2091 16 12C16 9.79086 14.2091 8 12 8C9.79086 8 8 9.79086 8 12C8 14.2091 9.79086 16 12 16ZM11 1H13V4H11V1ZM11 20H13V23H11V20ZM3.51472 4.92893L4.92893 3.51472L7.05025 5.63604L5.63604 7.05025L3.51472 4.92893ZM16.9497 18.364L18.364 16.9497L20.4853 19.0711L19.0711 20.4853L16.9497 18.364ZM19.0711 3.51472L20.4853 4.92893L18.364 7.05025L16.9497 5.63604L19.0711 3.51472ZM5.63604 16.9497L7.05025 18.364L4.92893 20.4853L3.51472 19.0711L5.63604 16.9497ZM23 11V13H20V11H23ZM4 11V13H1V11H4Z',
+  // Device/shut-down-line
+  power:
+    'M6.26489 3.80698L7.41191 5.44558C5.34875 6.89247 4 9.28873 4 12C4 16.4183 7.58172 20 12 20C16.4183 20 20 16.4183 20 12C20 9.28873 18.6512 6.89247 16.5881 5.44558L17.7351 3.80698C20.3141 5.61559 22 8.61091 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 8.61091 3.68594 5.61559 6.26489 3.80698ZM11 12V2H13V12H11Z',
+  // Device/smartphone-line
+  frame:
+    'M7 4V20H17V4H7ZM6 2H18C18.5523 2 19 2.44772 19 3V21C19 21.5523 18.5523 22 18 22H6C5.44772 22 5 21.5523 5 21V3C5 2.44772 5.44772 2 6 2ZM12 17C12.5523 17 13 17.4477 13 18C13 18.5523 12.5523 19 12 19C11.4477 19 11 18.5523 11 18C11 17.4477 11.4477 17 12 17Z',
+};
+
+interface IconButtonProps {
+  readonly label: string;
+  readonly icon: HardwareIconName;
+  readonly variant?: ButtonVariant;
+  readonly size?: ButtonSize;
+  readonly disabled?: boolean;
+  readonly loading?: boolean;
+  readonly pressed?: boolean;
+  readonly title?: string;
+  readonly onClick: () => void;
+}
+
+function mountIconButton(root: Element, initial: IconButtonProps): Handle<IconButtonProps> {
+  let props = initial;
+  let renderedIcon: HardwareIconName | null = null;
+  let iconNode: SVGSVGElement | null = null;
+
+  const node = document.createElement('button');
+  node.type = 'button';
+  node.className = 'oc-sdk oc-sdk-btn oc-icon-btn';
+
+  const labelEl = document.createElement('span');
+  node.append(labelEl);
+  root.append(node);
+
+  const paint = () => {
+    node.dataset.variant = props.variant ?? 'outline';
+    node.dataset.size = props.size ?? 'xs';
+    node.disabled = Boolean(props.disabled) || Boolean(props.loading);
+    node.dataset.loading = props.loading ? 'true' : 'false';
+    node.setAttribute('aria-busy', props.loading ? 'true' : 'false');
+    if (props.pressed === undefined) {
+      node.removeAttribute('aria-pressed');
+    } else {
+      node.setAttribute('aria-pressed', props.pressed ? 'true' : 'false');
+    }
+    if (props.title) {
+      if (node.title !== props.title) node.title = props.title;
+    } else if (node.hasAttribute('title')) {
+      node.removeAttribute('title');
+    }
+    if (props.icon !== renderedIcon) {
+      const nextIcon = makeSdkIcon(HARDWARE_ICON_PATHS[props.icon], 13, 'oc-icon-btn-svg');
+      if (iconNode) {
+        iconNode.replaceWith(nextIcon);
+      } else {
+        node.prepend(nextIcon);
+      }
+      iconNode = nextIcon;
+      renderedIcon = props.icon;
+    }
+    if (labelEl.textContent !== props.label) {
+      labelEl.textContent = props.label;
+    }
+  };
+
+  const onClick = () => {
+    if (props.disabled || props.loading) return;
+    props.onClick();
+  };
+
+  node.addEventListener('click', onClick);
+  paint();
+
+  return {
+    update: (next) => {
+      props = { ...props, ...next };
+      paint();
+    },
+    dispose: () => {
+      node.removeEventListener('click', onClick);
+      node.remove();
+    },
+  };
+}
 
 function streamConfigToStorage(cfg: StreamConfig) {
   return {
@@ -464,47 +582,61 @@ export function createToolbar(
     },
   });
 
-  const backBtn = mountButton(backBox, {
+  const backBtn = mountIconButton(backBox, {
     label: 'Back',
-    variant: 'ghost',
+    icon: 'back',
+    variant: 'outline',
     size: 'xs',
+    title: 'Android Back',
     onClick: () => void ctrl.act('/button', targetBody({ name: 'back' })),
   });
-  const homeBtn = mountButton(homeBox, {
+  const homeBtn = mountIconButton(homeBox, {
     label: 'Home',
-    variant: 'ghost',
+    icon: 'home',
+    variant: 'outline',
     size: 'xs',
+    title: 'Android Home',
     onClick: () => void ctrl.act('/button', targetBody({ name: 'home' })),
   });
-  const recentsBtn = mountButton(recentsBox, {
+  const recentsBtn = mountIconButton(recentsBox, {
     label: 'Recents',
-    variant: 'ghost',
+    icon: 'recents',
+    variant: 'outline',
     size: 'xs',
+    title: 'Android Recents',
     onClick: () => void ctrl.act('/button', targetBody({ name: 'recents' })),
   });
-  const rotateBtn = mountButton(rotateBox, {
+  const rotateBtn = mountIconButton(rotateBox, {
     label: 'Rotate',
-    variant: 'ghost',
+    icon: 'rotate',
+    variant: 'outline',
     size: 'xs',
+    title: 'Rotate screen',
     onClick: () => void ctrl.act('/rotate', targetBody()),
   });
-  const darkBtn = mountButton(darkBox, {
-    label: 'Theme',
-    variant: 'ghost',
+  const darkBtn = mountIconButton(darkBox, {
+    label: 'Dark',
+    icon: 'moon',
+    variant: 'outline',
     size: 'xs',
+    title: 'Switch to Dark mode',
     onClick: () => void ctrl.act('/appearance', targetBody()),
   });
-  const lockBtn = mountButton(lockBox, {
+  const lockBtn = mountIconButton(lockBox, {
     label: 'Power',
-    variant: 'ghost',
+    icon: 'power',
+    variant: 'outline',
     size: 'xs',
+    title: 'Power / Lock screen',
     onClick: () => void ctrl.act('/button', targetBody({ name: 'power' })),
   });
   const frameBtn = options.showFrameToggle
-    ? mountButton(frameBox, {
+    ? mountIconButton(frameBox, {
         label: 'Frame',
+        icon: 'frame',
         variant: 'outline',
         size: 'xs',
+        title: 'Toggle device frame',
         onClick: () => {
           const next = !(latest?.framed ?? true);
           void ctrl.host.storage.set('framed', next).catch(() => undefined);
@@ -1145,13 +1277,17 @@ export function createToolbar(
       homeBtn.update({ disabled: !booted });
       recentsBtn.update({ disabled: !booted });
       rotateBtn.update({ disabled: !booted });
+      const isDark = state.appearance === 'dark';
       darkBtn.update({
         disabled: !booted,
-        label: state.appearance === 'dark' ? 'Light' : 'Dark',
+        label: isDark ? 'Light' : 'Dark',
+        icon: isDark ? 'sun' : 'moon',
+        title: isDark ? 'Switch to Light mode' : 'Switch to Dark mode',
       });
       lockBtn.update({ disabled: !booted });
       frameBtn?.update({
         variant: state.framed ? 'secondary' : 'outline',
+        pressed: state.framed,
       });
       syncStreamUi();
       apkInstallBtn.update({ disabled: !booted });

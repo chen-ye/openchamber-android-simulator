@@ -4,6 +4,23 @@ export const STREAM_UI_CSS = `
 .oc-slot-stream {
   flex: 0 0 auto;
 }
+.oc-icon-btn {
+  gap: calc(5rem / 14);
+}
+.oc-icon-btn-svg {
+  flex: 0 0 auto;
+  opacity: 0.82;
+  transition: opacity 150ms ease-out;
+}
+.oc-icon-btn:hover:not(:disabled) .oc-icon-btn-svg,
+.oc-icon-btn[data-variant="secondary"] .oc-icon-btn-svg,
+.oc-icon-btn[aria-pressed="true"] .oc-icon-btn-svg {
+  opacity: 1;
+}
+.oc-sdk.oc-icon-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--interactive-focus-ring, var(--primary, var(--oc-primary, currentColor))) 65%, transparent);
+  outline-offset: 1px;
+}
 .oc-stream-trigger {
   display: inline-flex;
   align-items: center;
@@ -298,6 +315,9 @@ export const STREAM_UI_CSS = `
 }
 
 @media (pointer: coarse) {
+  .oc-sdk-btn.oc-icon-btn[data-size="xs"] {
+    padding: 0 calc(10rem / 14);
+  }
   .oc-stream-trigger {
     height: calc(36rem / 14);
     padding: 0 11px;
@@ -313,6 +333,7 @@ export const STREAM_UI_CSS = `
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .oc-icon-btn-svg,
   .oc-stream-trigger,
   .oc-stream-trigger-chevron,
   .oc-stream-chip,
