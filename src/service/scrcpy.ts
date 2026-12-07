@@ -934,8 +934,9 @@ export class ScrcpySession {
         '1',
         '-thread_type',
         'slice',
-        '-strict',
-        'unofficial',
+        // Expand limited TV-range BT.709/BT.601 decoder frames into full-range BT.601 JFIF for browser MJPEG display
+        '-vf',
+        'scale=in_range=auto:out_range=full:in_color_matrix=auto:out_color_matrix=bt601,format=yuvj420p',
         '-f',
         'image2pipe',
         '-vcodec',

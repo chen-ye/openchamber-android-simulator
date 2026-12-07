@@ -403,6 +403,10 @@ describe('ScrcpySession codec, jar caching fallback, ffmpeg hot-restart, and non
     const ffmpeg1 = spawnCalls[1]!;
     expect(ffmpeg1.args[ffmpeg1.args.indexOf('-f') + 1]).toBe('hevc');
     expect(ffmpeg1.args[ffmpeg1.args.indexOf('-q:v') + 1]).toBe('4');
+    expect(ffmpeg1.args).not.toContain('-strict');
+    expect(ffmpeg1.args[ffmpeg1.args.indexOf('-vf') + 1]).toBe(
+      'scale=in_range=auto:out_range=full:in_color_matrix=auto:out_color_matrix=bt601,format=yuvj420p',
+    );
 
     // Hot-restarting JPEG quality kills only ffmpeg1 and spawns ffmpeg2 with -q:v 9 without touching serverProc
     const replayPayload = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x26, 0x01]);
